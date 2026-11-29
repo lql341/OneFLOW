@@ -26,6 +26,8 @@
 #                            HIP run only (default unset: legacy behaviour)
 #   ONEFLOW_XB_HIP_SKIP_HOST_INTERFACE  pass ONEFLOW_HIP_SKIP_HOST_INTERFACE to
 #                            the HIP run only (default unset: legacy behaviour)
+#   ONEFLOW_XB_CPU_EXTRA_ENVS     semicolon-separated KEY=VALUE passed to the
+#                            CPU run only (trace/probe hooks; no HIP flags)
 #   ONEFLOW_XB_HIP_ALLOW_VISCOUS_BATCH  export ONEFLOW_ALLOW_VISCOUS_HIP_BATCH
 #                            (default: 1 for flagship, 0 for inviscid)
 #   ONEFLOW_XB_HIP_ALLOW_VISCOUS_GRADIENT  export
@@ -236,6 +238,14 @@ run_backend() {
             export ROCR_VISIBLE_DEVICES="${ROCR_VISIBLE_DEVICES:-0}"
         else
             export ONEFLOW_ACCEL_BACKEND=CPU
+            if [ -n "${ONEFLOW_XB_CPU_EXTRA_ENVS:-}" ]; then
+                local kv
+                IFS=';' read -ra _xb_cpu_extra_envs <<< "$ONEFLOW_XB_CPU_EXTRA_ENVS"
+                for kv in "${_xb_cpu_extra_envs[@]}"; do
+                    [ -z "$kv" ] && continue
+                    export "$kv"
+                done
+            fi
         fi
         timeout --foreground --signal=TERM --kill-after=15s "$timeout_seconds" \
             mpirun --bind-to core --map-by "$map_by" --report-bindings \

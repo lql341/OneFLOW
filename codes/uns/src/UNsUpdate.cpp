@@ -267,6 +267,17 @@ void UNsUpdate::UpdateFlowField( int solverType )
     ug.Init();
     unsf.Init();
 
+#ifdef ONEFLOW_ENABLE_HIP
+    // This is the host fallback (UseHipDeviceStateUpdate returned false, e.g.
+    // the viscous flagship).  With a device-authoritative resident state the
+    // host mirror is stale by design, so refresh it BEFORE the per-cell update
+    // reads unsf.q via PrepareData().  Doing this after the loop instead
+    // overwrites the freshly computed host q with the old device state and the
+    // solution freezes from the next step on (8-zone flagship, res.dat step 3+).
+    if ( HipProductionBackendSelected() )
+        NsRefreshHostStateMirror();
+#endif
+
     // Optional CPU-vs-HIP numerical trace at the host state-update entry (off by default).
     if ( std::getenv( "ONEFLOW_TRACE_POINTS" ) != nullptr
          && Iteration::outerSteps <= 2 )
@@ -302,15 +313,14 @@ void UNsUpdate::UpdateFlowField( int solverType )
         this->UpdateFlowFieldValue();
     }
 
-    // The host RK update rewrote owned cells of the host q mirror.  Publish
-    // that mutation through the resident-state generation contract so the next
-    // device consumer cannot reuse a stale resident primitive state.
+    // The host update rewrote owned cells of the host q mirror.  Publish that
+    // mutation so the next device consumer re-uploads instead of reusing the
+    // stale resident state.  Do NOT call NsRefreshHostStateMirror() here: it
+    // copies device -> host and would undo the update just computed above.
+    // The mirror was refreshed before the loop, which is the correct order.
 #ifdef ONEFLOW_ENABLE_HIP
     if ( HipProductionBackendSelected() )
     {
-        // A host write is only valid when the mirror is current; refresh it
-        // first if the device owned the field.
-        NsRefreshHostStateMirror();
         HipFluxBackend::Shared().NotifyHostFieldStateModified(
             Zone::GetUnsGrid() );
     }
