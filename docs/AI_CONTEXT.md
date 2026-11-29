@@ -30,9 +30,10 @@ source and tests. A plan describes intent, not proof that a feature or test exis
 
 ## Current accelerator status (2026-11-29)
 
-- **Branch/HEAD**: `dev`, base `824c352cf` pushed to `origin/dev`. Local/origin/upstream `master`
-  all at `701234a71`, merged into `dev`. The 2026-11-29 investigation adds uncommitted changes
-  (see Living TODO "当前状态") that will be committed on top of this base.
+- **Branch**: `dev`, kept identical to `origin/dev`; working tree clean at the last handoff commit.
+  Local/origin/upstream `master` all at `701234a71`, merged into `dev`. The 2026-11-29 investigation
+  is committed as two slices: the state-ownership fix (`b8c5748c7`) and the synced docs (`29ee00237`).
+  Verify the exact HEAD with `git rev-parse --short HEAD`; do not treat a SHA written here as current.
 - **B.4.1 boundary residual**: L1–L3 pass on **1 zone / 1 rank**. L3 full-dev 200 steps
   (`129048798`) residual `3.2e-20`, aero `0`, all three device-path flags yes.
 - **8 zone / 8 rank full-dev — unsolved, now localized to state ownership, not gradient numerics**:

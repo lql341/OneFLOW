@@ -6,7 +6,8 @@
 > 稳态显式三阶段 RK / 1 zone 与 8 zone）。本报告不代表粘性、湍流、Roe、LU-SGS、
 > 多重网格、双时间或多卡路径已完成 DCU 验证。
 > 2026-11-29 状态注记：粘性/SA 设备链目前只在 1 zone / 1 rank 通过 200 步跨后端门禁，
-> 8 zone / 8 rank 仍因 device 梯度数值不一致未通过；因此本报告的无粘数字仍有效，
+> 8 zone / 8 rank 仍因 host/device 状态所有权问题未通过（第 3 步 NaN，见 Living TODO B.4.1 L4）；
+> 因此本报告的无粘数字仍有效，
 > 但不可外推到旗舰粘性算例。当前状态见 `docs/plans/oneflow-development-todo.md`。
 
 ## 1. 结论摘要

@@ -4,10 +4,12 @@
 
 ## 当前状态（2026-11-29 核对）
 
-分支 `dev`，基线 `824c352cf` 已推送 `origin/dev`；local/origin/upstream `master` 三端均为
-`701234a71`，已并入 `dev`。**工作树有 2026-11-29 诊断产生的未提交改动**（`UNsUpdate.cpp` 的
-q 回刷顺序修复、`ci/kunshan/` 两个新工具与门禁参数、若干文档），本轮收口时一并提交推送。
-`7b97d2b52` 是最后一个纯代码提交，`824c352cf` 只改文档。
+分支 `dev`，与 `origin/dev` 同步，收口时工作树干净；local/origin/upstream `master` 三端均为
+`701234a71`，已并入 `dev`。本轮 2026-11-29 诊断已收口为两个提交：
+`b8c5748c7`（`UNsUpdate.cpp` q 回刷顺序修复 + `ci/kunshan/` 两个工具与门禁参数）、`29ee00237`
+（本页 / Phase Plan / AI_CONTEXT / handoff 等文档）。文档提交后 HEAD 会继续前移，
+**当前 SHA 一律以 `git rev-parse --short HEAD` 为准**，不要把本页的 SHA 当成实时值。更早的代码
+基线是 `7b97d2b52`，文档基线 `824c352cf`。
 
 **本页就是加速器主线的活 handoff**：当前状态、活动切片和证据索引都在这里；固定路径/命令见
 [当前交接](../handoff/oneflow-current-handoff.md) §1–§3，坑见 §5，导航与当前摘要见
@@ -95,8 +97,8 @@ residual 仍 fail。**未 pass 前不报 8:1 加速比。**
   | `129295463` | 在上一项基础上补梯度整场同步 | `2.089051e-10 fail`（第 3 步 `-nan`） | `0.0 PASS` | 与上一项几乎相同；梯度同步不是 NaN 来源，已回退 |
 
   - **已确认的根因**：`UNsUpdate::UpdateFlowField()` 因 `UseHipDeviceStateUpdate()` 对 `vismodel!=0` 返回 false 而走 host 路径；该路径逐单元算出新 q 写入 host 场后，紧接着的 `NsRefreshHostStateMirror()`（`codes/ns/src/NsRhs.cpp:111`，经 `RefreshHostPrimitiveState()`）做 **device→host** 覆盖，把刚算出的更新抹回旧设备值；`NotifyHostFieldStateModified()` 只 bump generation、不写设备。结果每步更新都被抵消，残差从第 3 步冻结、`state_update=0`。
-  - **已证实有效的修复（工作树中，未提交）**：把 `NsRefreshHostStateMirror()` 移到 host 更新循环**之前**让 host 读到当前 q，循环后只保留 `NotifyHostFieldStateModified()`。作业 `129295049`：aero `3.89e-2 → 0.0`、residual `1.4e-4 → 2.09e-10`、冻结消失。
-  - **仍未解决**：第 3 步起 `-nan`，residual 仍 fail。`UNsInvFlux.cpp` / `UNsGrad.cpp` 的梯度同步实验（`129295463`）无效已回退；当前工作树只保留 `UNsUpdate.cpp` 这一处数值改动。
+  - **已证实有效的修复（提交 `b8c5748c7`）**：把 `NsRefreshHostStateMirror()` 移到 host 更新循环**之前**让 host 读到当前 q，循环后只保留 `NotifyHostFieldStateModified()`。作业 `129295049`：aero `3.89e-2 → 0.0`、residual `1.4e-4 → 2.09e-10`、冻结消失。
+  - **仍未解决**：第 3 步起 `-nan`，residual 仍 fail。`UNsInvFlux.cpp` / `UNsGrad.cpp` 的梯度同步实验（`129295463`）无效已回退，未进入提交；`b8c5748c7` 只包含 `UNsUpdate.cpp` 这一处数值改动。
   - **NaN 的可能机制（未证实）**：`NsRefreshHostStateMirror()` 刷 q 后调用 `NsCalcGamaT()`（`codes/ns/src/NsRhs.cpp:135`）用 **host 梯度 `dqdx`** 算 gamma，但 `RefreshHostPrimitiveState()`（`HipFluxBackend.hip:5210`）只刷 q、不刷梯度 → gamma 可能来自 stale 梯度，`QToPrim` 后密度/压力变 NaN。
   - **下一步（按证据，不叠加假设）**：先定位第 3 步 NaN 的字段与单元——扩展 `ONEFLOW_TRACE_POINTS`（`UNsUpdate.cpp`）打印 NaN 步的 `q`/`dq`/`gama`/`timestep`，或让 `NsUpdate::CalcFlowField()` 的非物理分支（`codes/ns/src/NsUpdate.cpp:65`）报出 cell/field/value。拿到位置后再改代码，改完重跑 8 zone 门禁才算验证。**residual pass 之前不得声称 8 zone 已通过、不得引用 8:1。**
   - [x] `HipBoundarySupported` 的 `vismodel!=0` 硬拒绝已去掉（`codes/ns/src/NsSolverImp.cpp`，提交 `ab7a40fa8`）；kernel 补 viscous 壁面、symmetry ghost、bcQ 覆盖所有 BC。
@@ -173,7 +175,7 @@ residual 仍 fail。**未 pass 前不报 8:1 加速比。**
 - 准确性 gate：`evidence/gate/xb-dlfinal/128674985`（res 6.78e-21, aero 0）
 - 三项输出：`xb-final-check/128676813`、`xb-history-shift/128676991`
 - 确定性：`xb-determinism/128677591`
-- boundary device：`xb-boundary/128680850`（220x，res 1.8e-12 待收）
+- boundary device：`xb-boundary/128680850`（220x；当时的 `res 1.8e-12` 已由 2026-11-26 symmetry ghost 修复收口，见 `128965585` / `128967034`）
 - **B.4.1 收口（symmetry ghost）**：`evidence/gate/128965585-b41sym`（L1 20 步）、`evidence/gate/128967034-b41sym`（200 步）
 - **B.4.1 L2/L3（full-dev）**：`evidence/gate/129045272-b41sym`（20 步，三判据 yes）、`evidence/gate/129048798-b41sym`（200 步，residual 3.2e-20 / aero 0）
 - **B.5.1 full-dev 基线**：同 `129048798`，LU-SGS 占 HIP 顶层 52.7%，端到端 2.42×

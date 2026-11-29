@@ -1,7 +1,8 @@
 # OneFLOW 交接（living）
 
-> 2026-11-29 核对。工作分支 `dev`，当前接手项为 B.4.1 的多区（8 zone / 8 rank）device 梯度
-> 数值问题；B.5.1 LU-SGS 是待决策的性能项。历史测量和旧章节从 Living TODO 的证据索引进入。
+> 2026-11-29 核对。工作分支 `dev`，当前接手项为 B.4.1 的多区（8 zone / 8 rank）state 所有权
+> 问题（q 回刷修复后 aero 已逐位一致，剩第 3 步 NaN）；B.5.1 LU-SGS 是待决策的性能项。
+> 历史测量和旧章节从 Living TODO 的证据索引进入。
 
 > **这是唯一的交接文档，就地更新，不再按日期新建。**
 > 当前切片与验收勾选在 [`../plans/oneflow-development-todo.md`](../plans/oneflow-development-todo.md)；
@@ -15,7 +16,7 @@
 ## 0. 60 秒上手
 
 1. 读 `AGENTS.md`（分支模型、门禁顺序、口径纪律、工作区规则）。
-2. 打开 **Living TODO 当前切片**。当前焦点是 8 zone / 8 rank 的 device 梯度数值问题；
+2. 打开 **Living TODO 当前切片**。当前焦点是 8 zone / 8 rank 的 state 所有权问题（第 3 步 NaN）；
    1 zone / 1 rank 已通过 200 步门禁。B.5.1 LU-SGS 设备化是待你拍板的性能项。
    **主线优先级只以 Living TODO 当前切片 为准**；本文只记“怎么跑”和“已经踩过的坑”，
    两边不一致时改本文，不要改 todo 的台账。
@@ -111,10 +112,12 @@ normal/strict → 50 步稳定性；性能改动再加 paired。任何一步失�
 
 ## 4. 当前任务指针（每次会话就地更新）
 
-**2026-11-29 核对**。`dev` HEAD `824c352cf`，已推送 `origin/dev`，工作树干净。
-local/origin/upstream `master` 三端均为 `701234a71` 并已并入 `dev`。最后一个代码提交是
-`7b97d2b52`（symmetry 算术共享、`-O3` 设备编译、LU-SGS profiler、门禁硬化）；
-`824c352cf` 只改文档，未触及 `codes/` 与 `ci/`。
+**2026-11-29 核对**。`dev` 与 `origin/dev` 同步，收口时工作树干净；local/origin/upstream
+`master` 三端均为 `701234a71` 并已并入 `dev`。本轮两个提交：`b8c5748c7`（`UNsUpdate.cpp`
+q 回刷顺序修复 + `ci/kunshan/` 工具与门禁参数）、`29ee00237`（文档同步）。
+**当前 SHA 以 `git rev-parse --short HEAD` 为准**，本页记录的提交号是历史定位点，不是实时状态。
+基线 `824c352cf` 只改文档；`7b97d2b52` 是上一轮最后一个代码提交
+（symmetry 算术共享、`-O3` 设备编译、LU-SGS profiler、门禁硬化）。
 
 **已验证（1 zone / 1 rank）**：B.4.1 L1–L3 全过。
 L3 full-dev 200 步 `129048798`：residual `3.2e-20`、aero `0`，三判据全 yes。
@@ -137,8 +140,8 @@ residual 3.4e-21 pass；双 on `129056842` residual 2.0e-6 fail。
 host 算出的新 q 被随后（更新循环之后）的 `NsRefreshHostStateMirror()`（device→host）覆盖抹回旧值。
 把该调用移到循环之前即修正所有权顺序，aero 立即逐位一致。
 
-**工作树状态**：`UNsUpdate.cpp` 这一处数值修复保留（待本轮提交），`UNsInvFlux.cpp`/`UNsGrad.cpp`
-的梯度同步实验已回退。`ci/kunshan/` 新增 `f2-gradient-viscous-multizone-gate.sh`、
+**提交状态**：`UNsUpdate.cpp` 这一处数值修复已提交为 `b8c5748c7`；`UNsInvFlux.cpp`/`UNsGrad.cpp`
+的梯度同步实验已回退、未进入提交。`ci/kunshan/` 新增 `f2-gradient-viscous-multizone-gate.sh`、
 `compare_state_trace.py`，并给门禁加了 `ONEFLOW_XB_CPU_EXTRA_ENVS`。
 
 **下一步（按证据，不叠加假设）**：定位第 3 步 NaN 的字段与单元——扩展 `ONEFLOW_TRACE_POINTS`

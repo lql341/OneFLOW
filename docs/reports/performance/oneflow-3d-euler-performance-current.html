@@ -25,7 +25,7 @@
 </nav>
 <article>
 <h1>OneFLOW 3D Euler 主求解器 DCU 性能报告（当前）</h1>
-<blockquote>状态：首份 3D 主求解器性能报告，替换 <code>docs/plans/oneflow-development-todo.md</code> 中的 临时数字。测量日期 2026-11-02。 范围：受限无粘 3D 路径（五方程 / Lax–Friedrichs / <code>ilim=0</code> / <code>vismodel=0</code> / 稳态显式三阶段 RK / 1 zone 与 8 zone）。本报告不代表粘性、湍流、Roe、LU-SGS、 多重网格、双时间或多卡路径已完成 DCU 验证。 2026-11-29 状态注记：粘性/SA 设备链目前只在 1 zone / 1 rank 通过 200 步跨后端门禁， 8 zone / 8 rank 仍因 device 梯度数值不一致未通过；因此本报告的无粘数字仍有效， 但不可外推到旗舰粘性算例。当前状态见 <code>docs/plans/oneflow-development-todo.md</code>。</blockquote>
+<blockquote>状态：首份 3D 主求解器性能报告，替换 <code>docs/plans/oneflow-development-todo.md</code> 中的 临时数字。测量日期 2026-11-02。 范围：受限无粘 3D 路径（五方程 / Lax–Friedrichs / <code>ilim=0</code> / <code>vismodel=0</code> / 稳态显式三阶段 RK / 1 zone 与 8 zone）。本报告不代表粘性、湍流、Roe、LU-SGS、 多重网格、双时间或多卡路径已完成 DCU 验证。 2026-11-29 状态注记：粘性/SA 设备链目前只在 1 zone / 1 rank 通过 200 步跨后端门禁， 8 zone / 8 rank 仍因 host/device 状态所有权问题未通过（第 3 步 NaN，见 Living TODO B.4.1 L4）；因此本报告的无粘数字仍有效， 但不可外推到旗舰粘性算例。当前状态见 <code>docs/plans/oneflow-development-todo.md</code>。</blockquote>
 <h2 id="s1">1. 结论摘要</h2>
 <p>同一节点、同一算例、交替执行的配对测量（8 zone / 8 rank）：</p>
 <div class="table-wrap"><table><thead><tr><th>后端</th><th>资源</th><th>中位数 ms/step</th><th>3 次样本</th></tr></thead><tbody><tr><td>CPU</td><td>8 ranks × 1 core</td><td>**288.20**</td><td>285.03 / 288.78 / 288.20</td></tr><tr><td>HIP</td><td>1 DCU（8 ranks 共享）</td><td>**15.59**</td><td>15.59 / 16.49 / 14.83</td></tr></tbody></table></div>
