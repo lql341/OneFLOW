@@ -443,8 +443,8 @@ const char * StageProfiler::CategoryForTask( const std::string & taskName )
     // "initialization"), so the sweep that dominates an LU-SGS run had no row
     // in stage.tsv at all.  Without an independent timer the implicit solver
     // could not be sized against the rest of the step, which is the whole
-    // question behind the B.4.4 decision.  Names match CmxTaskNames.h and
-    // system/ns/function/funcMap.txt exactly.
+    // question behind the B.5.1 (LU-SGS device-port) decision.  Names match
+    // CmxTaskNames.h and system/ns/function/funcMap.txt exactly.
     if ( taskName == "LUSGS_LOWER_SWEEP" ) return "lusgs_lower_sweep";
     if ( taskName == "LUSGS_UPPER_SWEEP" ) return "lusgs_upper_sweep";
     if ( taskName == "UPDATE_FLOWFIELD_LUSGS" ) return "lusgs_update_flowfield";

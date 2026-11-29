@@ -6,7 +6,7 @@
 
 This directory stores maintained project reports and selected historical snapshots.
 Plans, handoffs, runbooks, and validation evidence live in their dedicated sibling
-directories under `doc/`; they do not belong here. Individual CI logs, Slurm records,
+directories under `docs/`; they do not belong here. Individual CI logs, Slurm records,
 and environment dumps belong in CI artifacts or isolated cluster run directories.
 
 ## Regression and residuals
@@ -42,7 +42,6 @@ and environment dumps belong in CI artifacts or isolated cluster run directories
 - [Handoff](../handoff/)
 - [Runbooks](../runbooks/)
 - [Validation evidence](../evidence/)
-- [Drafts](../_drafts/)
 
 ## Naming convention
 

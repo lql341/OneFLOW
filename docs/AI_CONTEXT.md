@@ -28,23 +28,36 @@ Reading order for an accelerator task:
 Do not start by reading the whole repository, and do not trust a handoff note over the current
 source and tests. A plan describes intent, not proof that a feature or test exists.
 
-## Current accelerator status (2026-11-28)
+## Current accelerator status (2026-11-29)
 
-- **Branch/HEAD**: `dev` at `7b97d2b52`, pushed to `origin/dev`. Local/origin/upstream `master`
-  all at `701234a71`; `dev` has merged master and is clean.
+- **Branch/HEAD**: `dev`, base `824c352cf` pushed to `origin/dev`. Local/origin/upstream `master`
+  all at `701234a71`, merged into `dev`. The 2026-11-29 investigation adds uncommitted changes
+  (see Living TODO "当前状态") that will be committed on top of this base.
 - **B.4.1 boundary residual**: L1–L3 pass on **1 zone / 1 rank**. L3 full-dev 200 steps
-  (`129048798`) residual `3.2e-20`, aero `0`, all three device-path flags yes. See Living TODO.
-- **8 zone / 8 rank full-dev**: numerically failing, bisected to the **device gradient** chain.
-  Device flux alone passes (`129083701` residual `3.4e-21`); full host passes (`129082789`
-  residual `0`); both device paths on fails (`129056842` residual `2.0e-6`). A forced-download
-  hypothesis was tried, disproved (residual worsened to `1.4e-4`), and reverted.
-  **Do not report an 8:1 speedup until this is fixed.** The `3.6e-2` aero difference at 8 zones
-  also appears in the pure-host arm (partition accumulation order), so it is not a device defect.
+  (`129048798`) residual `3.2e-20`, aero `0`, all three device-path flags yes.
+- **8 zone / 8 rank full-dev — unsolved, now localized to state ownership, not gradient numerics**:
+  the original bisection (`129082789` full host pass / `129083701` device-flux-only pass /
+  `129056842` both-on fail) pointed at the device gradient chain, but six 2026-11-29 cluster
+  experiments falsified the gradient/mirror/dq hypotheses and found the real failure mode:
+  the HIP residual **freezes from step 3** (`state_update=0`) because the host LU-SGS update is
+  overwritten by a device→host mirror refresh that runs *after* it. Moving that refresh before
+  the update (job `129295049`) made **aero byte-identical (`3.89e-2 fail` → `0.0 PASS`)** and
+  residual `1.4e-4` → `2.09e-10`, but step 3 now turns `-nan`. A follow-up gradient-download
+  change (`129295463`) did not change the result. **Do not report an 8:1 speedup until residual
+  passes.** Full detail and every job id: Living TODO B.4.1 L4; handoff §4/§5.
 - **Performance caliber**: the 1-zone `2.42×` is 1 core vs 1 DCU and is **not comparable** with
-  the 18.5× inviscid 8:1 figure. LU-SGS is the largest HIP-side stage (~53%) and remains host code.
-- **Next action**: locate the multi-zone device-gradient defect (`HipFluxBackend::CalcGradient`
-  ghost-gradient source), fix it, then re-run 8 zone 20 steps to a numeric pass before any 8:1
-  performance claim.
+  the 18.5× inviscid 8:1 figure. LU-SGS is the largest HIP-side stage (~53%) and remains host code;
+  the device-port decision is tracked as `B.5.1` in the Living TODO (old `B.4.4` was a numbering
+  error — `B.4.x` means SA turbulence in the phase plan).
+- **Verification principle (hard rule)**: numerical/backend claims are validated **only on the
+  Kunshan DCU cluster** via the `scnet-hpc` skill, never by local CPU builds. The local checkout
+  is CPU-only (`ONEFLOW_ENABLE_HIP=OFF`, no MPI headers, CGNS build broken); local tests are
+  useful for policy/contract checks but are not gate evidence. OpenAPI is the default submit
+  backend, SSH (`kseshell`/`zzeshell`) the fallback; keys installed 2026-11-27 expire **2026-12-27**.
+- **Next action**: locate the step-3 NaN before touching code again. Extend `ONEFLOW_TRACE_POINTS`
+  (`UNsUpdate.cpp`) to print `q`/`dq`/`gama`/`timestep` at the failing step, or make the
+  non-physical branch in `NsUpdate::CalcFlowField()` report cell/field/value. Then fix the single
+  identified cause and re-run the 8-zone 20-step gate to a numeric pass.
 
 ## R1 status (hexin)
 
@@ -63,7 +76,7 @@ longer tracks its per-slice state — consult that roadmap and the exact-commit 
 ## Fixed cluster facts (see handoff §1–§3 for the full tables)
 
 - Access: `scnet-hpc` skill; OpenAPI is the default submit backend, SSH (`kseshell`, `zzeshell`)
-  is the fallback when OpenAPI is unavailable. Renewed SSH keys 2026-11-27 expire **2026-12-27**.
+  is the fallback when OpenAPI is unavailable. SSH keys installed 2026-11-27 expire **2026-12-27**.
 - Workspace: `$HOME/oneflow/` with fixed `src/ build/app/ fixtures/ evidence/ snapshots/ scripts/ logs/`.
 - Source transfer: `git archive` → upload to `snapshots/` → job unpacks to `src/OneFLOW`.
 - Gates: the Kunshan scripts in `ci/kunshan/`; run the CPU five-case suite and the HIP contract

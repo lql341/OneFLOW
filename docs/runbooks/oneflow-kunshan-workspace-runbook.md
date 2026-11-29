@@ -9,7 +9,8 @@
 
 工作区根固定为集群上的 `$HOME/oneflow/`（仓库里写成 `<workspace>/`，绝对路径只出现
 在集群侧工作区 README，不进仓库）。远端操作走当前安装的 scnet-hpc 技能：
-OpenAPI 是结构化提交的默认后端；SSH 已于 2026-11-19 续期恢复，可用于交互诊断与编译。
+OpenAPI 是结构化提交的默认后端；昆山/华中一区的 SSH 密钥已于 2026-11-27 更换并验证，
+可用于交互诊断与编译，**2026-12-27 到期**，到期前需重新换 KEY。
 不要手搓 ssh/scp 循环。除既有的共享工具链前缀外，不得在
 别处新建 OneFLOW 工作区：
 
@@ -152,7 +153,7 @@ python3 "$ONEFLOW_SRC/ci/kunshan/verify-multizone-fixture.py" \
 
 上述参数必须以实际加载顺序为准：若 `control.txt` 在 `grid.txt` 后加载 `part.txt`，
 `npartproc` / `partition_type` / `part_uns_file` 应在 `part.txt` 中同步设置，
-避免后加载的旧值覆盖本次分区参数（见交接坑 19）。
+避免后加载的旧值覆盖本次分区参数。
 
 2026-11-08 结果：16 zone / 16 rank，`zones=16 interfaces=52946`，
 `MULTIZONE_FIXTURE_PASS`。32 zone 用同一配方（`npartproc=32`）。
@@ -222,7 +223,7 @@ sed -i -E '/^[[:space:]]*TurbSolver[[:space:]]*$/d' <case>/script/solver.txt
 
 规则：
 
-1. **串行化**。提交任何会写 `src/OneFLOW` 或 `build/app` 的作业前先 `squeue -u luql`
+1. **串行化**。提交任何会写 `src/OneFLOW` 或 `build/app` 的作业前先 `squeue -u $USER`
    确认队列空；有在跑的，等它结束再投。**不要**并发投两个构建作业来"省时间"。
 2. **不要在窗口期查目录**。构建作业运行中 `ls src/OneFLOW/codes` 得到空目录是部署
    窗口的正常现象，不能作为"源码丢失"的证据；以作业自己 `evidence/build/<jobid>/`
@@ -236,7 +237,7 @@ sed -i -E '/^[[:space:]]*TurbSolver[[:space:]]*$/d' <case>/script/solver.txt
    2026-11-17 实测：用 `scnet.py submit --remote-path <script>` 提交时，SSH 超时返回的
    job_id 可能对应的仍是**上一次**写在 `job_BASE.slurm` 里的命令。作业会 `COMPLETED`
    且退出码 0，但**跑的不是你要的脚本**，证据目录也不会出现。判别法：投完立刻
-   `grep -E 'of-<name>|sbatch -J' /public/home/luql/oneflow/logs/job_BASE.slurm`
+   `grep -E 'of-<name>|sbatch -J' <workspace>/logs/job_BASE.slurm`
    确认脚本名和 `-o` 路径都对。**优先用 OpenAPI `--command 'bash <script>'`**，
    它会显式写 `-J` 和 `-o`。
 
@@ -298,7 +299,7 @@ ghost 的 `q[rc]`。**设备模式下这个 ghost 从不被刷新**，`CorrectGr
 | 作业名 | `of-<category>[-<purpose>]`，固定 category 见 §1c |
 | 启动方式 | **只能 `mpirun`**；`srun` 下 MPI size=1，每个 rank 会解全部 zone |
 | 布局 | `--bind-to core --map-by slot`；8 ranks/卡用 `scripts/rank.sh` 映射 `HIP_VISIBLE_DEVICES` |
-| 环境 | 常规作业 source `scripts/env.sh`（MPI 5.0.11 / UCX 1.22.0 / gcc16 / DTK 26.04 / cmake 4.4.3；CMake 必须在 PATH）；rocprof 另需交接坑 31 的 module 初始化 |
+| 环境 | 常规作业 source `scripts/env.sh`（MPI 5.0.11 / UCX 1.22.0 / gcc16 / DTK 26.04 / cmake 4.4.3；CMake 必须在 PATH）；rocprof 另需交接文档「测量与工具链」的 module 初始化 |
 | 网络 | `UCX_NET_DEVICES=mlx5_0:1`、`UCX_IB_DEVICES=mlx5_0`（其他 HCA 会 `ibv_create_ah` EINVAL） |
 | 大数据传输 | **`UCX_RNDV_THRESH=16384`**：40 KB 的设备指针报文从 **4989 µs 降到 26.7 µs**（187×）。不加这条，UCX 在 ~208 KB 以下选 eager，而 eager 从设备内存拷贝时走 PCIe BAR 逐字节路径（8.4 MB/s）。见 §4 故障表 |
 | MPI coll | `OMPI_MCA_coll=^hcoll,han`（非均匀分布会崩在 `coll/han`） |

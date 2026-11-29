@@ -1,7 +1,7 @@
 # OneFLOW 交接（living）
 
-> 2026-11-22 核对。工作分支 `dev`，当前接手项为 B.4.1 symmetry ghost 反射与 B.4.4 LU-SGS。
-> 历史测量和旧章节从 Living TODO 的证据索引进入。
+> 2026-11-29 核对。工作分支 `dev`，当前接手项为 B.4.1 的多区（8 zone / 8 rank）device 梯度
+> 数值问题；B.5.1 LU-SGS 是待决策的性能项。历史测量和旧章节从 Living TODO 的证据索引进入。
 
 > **这是唯一的交接文档，就地更新，不再按日期新建。**
 > 当前切片与验收勾选在 [`../plans/oneflow-development-todo.md`](../plans/oneflow-development-todo.md)；
@@ -15,12 +15,12 @@
 ## 0. 60 秒上手
 
 1. 读 `AGENTS.md`（分支模型、门禁顺序、口径纪律、工作区规则）。
-2. 打开 **Living TODO 当前切片**。先验证 M6 粘性通量写回和气动力；
-   H2 已在两节点两卡配置复验，A4 排在本轮正确性验收之后。
+2. 打开 **Living TODO 当前切片**。当前焦点是 8 zone / 8 rank 的 device 梯度数值问题；
+   1 zone / 1 rank 已通过 200 步门禁。B.5.1 LU-SGS 设备化是待你拍板的性能项。
    **主线优先级只以 Living TODO 当前切片 为准**；本文只记“怎么跑”和“已经踩过的坑”，
    两边不一致时改本文，不要改 todo 的台账。
 3. 要动集群先读 §1（固定路径）与 runbook：**OpenAPI 仍是结构化提交的默认后端**；
-   SSH 已于 2026-11-19 续期恢复，可用于交互诊断、编译和传输。远端改动仍按固定
+   SSH 密钥 2026-11-27 更换，**2026-12-27 到期**，可用于交互诊断、编译和传输。远端改动仍按固定
    工作区与可复现作业脚本执行，不要手搓 ssh/scp 循环。
 4. 收尾：勾选 todo、证据落 `evidence/<gate>/<jobid>/`、更新本文 §4 与 §5；
    环境或路径变化同步 runbook 与 本文 §1。
@@ -41,11 +41,11 @@
 | 日志 | `$HOME/oneflow/logs/` | 作业 stdout/stderr | 保留 14 天 |
 | 弃用 | `$HOME/oneflow/_attic/<date>/` | 待删物 | 观察一轮后清（`cleanup.sh`，7 天） |
 
-**集群接入现状（2026-11-19 更新）**：两个区域的 SSH 密钥已续期并在本机安装，
-`ssh kseshell`（昆山 `login01`）与 `ssh zzeshell`（华中一区 `zz-login02`）均以 `luql`
-登录成功；`scnet.py --backend ssh --cluster <c> doctor` 全项通过。密钥到期：
-昆山 `2027-02-05`，华中一区 `2027-02-07`。旧的 2026-11-08 `Permission denied (publickey)`
-记录已失效。
+**集群接入现状（2026-11-27 更新）**：昆山（`kseshell`）与华中一区（`zzeshell`）的密钥已换成
+2026-11-27 那一对并在本机安装，`ssh kseshell` / `ssh zzeshell` 以 `luql` 登录；
+`scnet.py --backend ssh --cluster <c> doctor` 全项通过。**二者到期 2026-12-27**，备份在
+`~/.ssh/backup-20261127/`（旧备份 `backup-20261127` 里是过期那一对）。同批更换中
+`wuzhshell` / `xianshell` 的公钥被服务器拒绝，已改走密码/agent，不影响昆山流程。
 
 当前约束（区分后端）：
 
@@ -71,10 +71,10 @@
 | 项 | 值 | 原因 |
 |---|---|---|
 | 启动 | **只能 `mpirun --bind-to core --map-by slot`** | `srun` 下 MPI size=1，每个 rank 会解全部 zone |
-| 环境 | 常规作业 source `scripts/env.sh` | MPI/UCX/DTK 必须显式进 PATH；rocprof 另需坑 31 的已验证 module 初始化 |
+| 环境 | 常规作业 source `scripts/env.sh` | MPI/UCX/DTK 必须显式进 PATH；rocprof 另需下节「测量与工具链」里的 module 初始化 |
 | HCA | `UCX_NET_DEVICES=mlx5_0:1`、`UCX_IB_DEVICES=mlx5_0` | 其它 HCA 的 `ibv_create_ah` 返回 EINVAL |
 | MPI coll | `OMPI_MCA_coll=^hcoll,han` | 非均匀分布会崩在 `coll/han` |
-| CMake | `/public/home/luql/apprepo/cmake/4.4.3/bin/cmake`（`env.sh` 已把它加入 `PATH`） | 旧的 `$HOME/tools/cmake-3.30.5` 已随家目录清理删除；模块里的 cmake 是死链 |
+| CMake | 集群侧 `<workspace>/apprepo/cmake/4.4.3/bin/cmake`（`env.sh` 已把它加入 `PATH`） | 旧的 `$HOME/tools/cmake-3.30.5` 已随家目录清理删除；模块里的 cmake 是死链 |
 | DTK | `dtk-26.04`（显式加 `bin/llvm/bin/hip/lib` 等） | 不显式设会落到系统旧 ROCm |
 | 资源口径 | 1 DCU 槽 = 8 核；CPU 基线在 `kshcnormal` | 跨队列比较必须换算到同一口径 |
 | 基准 | 1000 步、50 步 warmup、`nFieldSave/nResSave/nForceSave=100000`、CFL 0.01 | 100 步或 kernel-only 不能作生产结论 |
@@ -88,7 +88,7 @@
 git -C <repo> status --short          # 提交前必须干净
 # 集群侧脚本（都在固定工作区，由作业内执行）
 source $HOME/oneflow/scripts/env.sh
-$HOME/oneflow/scripts/build-app.sh                    # 增量编译（两步 make，见坑 12）
+$HOME/oneflow/scripts/build-app.sh                    # 增量编译（两步 make，见下节）
 $HOME/oneflow/scripts/gate.slurm                      # 3 步 trace + 200 步 XB + 500 步分项 + 3x1000 步
 $HOME/oneflow/scripts/paired-ab.slurm                 # 同二进制 paired A/B
 $HOME/oneflow/scripts/cpu-regression.slurm            # CPU 五算例 normal/strict
@@ -111,27 +111,56 @@ normal/strict → 50 步稳定性；性能改动再加 paired。任何一步失�
 
 ## 4. 当前任务指针（每次会话就地更新）
 
-**2026-11-28 收口点**。`dev` HEAD `7b97d2b52`，已推送 `origin/dev`，工作树干净。
-local/origin/upstream `master` 三端均为 `701234a71` 并已并入 `dev`。本轮 5 个 commit：
-B.4.1 symmetry 算术共享、`-O3` 设备编译、LU-SGS profiler、门禁硬化、台账收口。
+**2026-11-29 核对**。`dev` HEAD `824c352cf`，已推送 `origin/dev`，工作树干净。
+local/origin/upstream `master` 三端均为 `701234a71` 并已并入 `dev`。最后一个代码提交是
+`7b97d2b52`（symmetry 算术共享、`-O3` 设备编译、LU-SGS profiler、门禁硬化）；
+`824c352cf` 只改文档，未触及 `codes/` 与 `ci/`。
 
 **已验证（1 zone / 1 rank）**：B.4.1 L1–L3 全过。
 L3 full-dev 200 步 `129048798`：residual `3.2e-20`、aero `0`，三判据全 yes。
 端到端 2.42× 是 1 核 / 1 DCU 口径，不可与 18.5×（8:1 无粘）混谈。
 完整数值与证据索引见 [Living TODO](../plans/oneflow-development-todo.md)。
 
-**8 zone / 8 rank（未完成）**：full-dev 数值 fail，已二分定位到 device 梯度链。
-全 host `129082789` residual 0 pass；device flux on + 梯度 off `129083701` residual 3.4e-21 pass；
-双 on `129056842` residual 2.0e-6 fail。强制下载假设被证伪（恶化到 1.4e-4）并已回退。
-aero 3.6e-2 在纯 host 两臂同样存在，是分区累加差异，非 device 问题。
-**下一步**：定位 `HipFluxBackend::CalcGradient` 的多区 ghost 梯度来源，修好后重跑 8 zone 20 步。
+**8 zone / 8 rank（仍未解决）**：full-dev 数值 fail，三组实验锁定在
+device 梯度链。全 host `129082789` residual 0 pass；device flux on + 梯度 off `129083701`
+residual 3.4e-21 pass；双 on `129056842` residual 2.0e-6 fail。
+
+**2026-11-29 六次集群诊断（全部 kshdnormal / 8 rank / 1 DCU，证据 `<ws>/evidence/gate/<jobid>/`）**：
+- `129290670` 强制整场梯度下载 → residual `1.416016e-04 fail`，证伪「host 梯度新鲜度是根因」，已回退；
+- `129291971` 恢复 dq 交换（`ONEFLOW_HIP_SKIP_UNUSED_INTERFACE=0`）→ `2.004349e-06 fail`，dq 跳过会恶化但非根因；
+- `129293023` 状态 trace → `state_update=0`，证实设备状态更新内核从未执行、q 冻结；
+- `129295049` **`UNsUpdate.cpp` 把 `NsRefreshHostStateMirror()` 从 host 更新循环之后移到之前** →
+  aero `3.89e-2 fail` → **`0.0 PASS`**、residual `1.4e-4` → `2.09e-10`、**冻结消失，但第 3 步起 `-nan`**；
+- `129295463` 再补梯度整场同步 → 与上项几乎相同，证伪梯度同步是 NaN 来源，已回退。
+
+**根因（代码层已确认）**：`UseHipDeviceStateUpdate()` 对 `vismodel!=0` 返回 false，旗舰走 host LU-SGS；
+host 算出的新 q 被随后（更新循环之后）的 `NsRefreshHostStateMirror()`（device→host）覆盖抹回旧值。
+把该调用移到循环之前即修正所有权顺序，aero 立即逐位一致。
+
+**工作树状态**：`UNsUpdate.cpp` 这一处数值修复保留（待本轮提交），`UNsInvFlux.cpp`/`UNsGrad.cpp`
+的梯度同步实验已回退。`ci/kunshan/` 新增 `f2-gradient-viscous-multizone-gate.sh`、
+`compare_state_trace.py`，并给门禁加了 `ONEFLOW_XB_CPU_EXTRA_ENVS`。
+
+**下一步（按证据，不叠加假设）**：定位第 3 步 NaN 的字段与单元——扩展 `ONEFLOW_TRACE_POINTS`
+打印 NaN 步的 `q`/`dq`/`gama`/`timestep`，或让 `NsUpdate::CalcFlowField()` 的非物理分支报出
+cell/field/value；拿到位置后再改。**residual pass 之前不得声称 8 zone 已通过、不得引用 8:1。**
 
 ## 5. 已知坑与设计约束（只加有长期价值的）
 
 ### Device 路径与数值
-- **双 opt-in**：`vismodel!=0` 时 `UseHipBatchAdapter`（`UNsInvFlux.cpp:899`）与 `UseHipGradient`
-  （`:791`）各查一个独立开关；只开 batch 得「device flux + host 梯度」混合路径，
-  `gradient_kernel=0`、`rhs_inviscid` 21→360 ms/step（`128983927`）。旗舰两个都要开。
+- **双 opt-in**：`vismodel!=0` 时 `UNsInvFlux::UseHipBatchAdapter`（查 `ONEFLOW_ALLOW_VISCOUS_HIP_BATCH`）
+  与 `UNsInvFlux::UseHipGradient`（查 `ONEFLOW_ALLOW_VISCOUS_HIP_GRADIENT`）各查一个独立开关；
+  只开 batch 得「device flux + host 梯度」混合路径，`gradient_kernel=0`、`rhs_inviscid` 21→360 ms/step
+  （`128983927`）。旗舰两个都要开。按函数名定位，不要记行号（本轮改动已让旧行号失效）。
+- **多区 ghost 梯度不在 `CalcGradient` 里**：`CalcGradient` 只算 owner cell 的 Green-Gauss；
+  cross-zone 的 ghost 切片由 `UNsGrad::CalcGradHip` 的 packed 交换（`UnpackGradientFacesFromDevice`/
+  `UnpackGradientFacesFromHost`，`swap_download` 计时）写入，目标单元由 `CachedGradientEndpoints`
+  按 `GetTId(iFace, ghostId+1)` 缓存。追多区梯度问题从这里开始，不要只看 kernel。
+- **host 梯度新鲜度不是 8 zone 根因（2026-11-29 集群证伪）**：曾怀疑 `UNsVisFlux` 读整个 host
+  梯度场、而多区 `downloadGradient && !packedExchange` 把它抑制成旧值。改成「粘性不走 packed」
+  后集群跑 8 zone / 20 步（`129290670`），`download_gradient=1` 确认改动生效，residual 仍
+  **1.4e-4 fail**——与早期强制下载被证伪同值。改动已回退。仍可复用的判据：先列清谁读 host 场、
+  读哪些单元，再决定镜像集合；但不要用这个假设直接改代码。
 - **三判据**：`DEVICE_FLUX_ON`（能力报告 `enabled=1`）、`DEVICE_GRADIENT_ON`（`gradient_kernel>0`）、
   `TIMING_USABLE`（两者皆 yes）。`rhs_inviscid` 仅参考，**禁止**单独判 device ON；
   `HIP kernel` 只计 launch，不含同步。工具：`ci/kunshan/parse-xb-device-path.py`（exit 0/2）。
@@ -152,8 +181,12 @@ aero 3.6e-2 在纯 host 两臂同样存在，是分区累加差异，非 device 
 - **GPU 占用率**：`/sys/class/drm/cardN/device/gpu_busy_percent`（`device/` 必须有），
   不能取全局最大值（会读到同节点其他租户）。`rocminfo` 不理会设备可见性变量，
   判断视图用 `hipGetDeviceCount` + `hipDeviceGetPCIBusId`。
-- **rocprof 不可用**：v1 硬编码 `/opt/dtk-26.04/bin/rocminfo`，v2 `--kernel-trace` 在小内存 OOM
-  且 `-d` 不落 CSV；补丁后仅 dispatch 计时可用。仅有 kernel 时间不能证明接近 roofline。
+- **rocprof 需要"module + 复制工具树 + 改一行"，且只给 dispatch 计时**（DTK 26.04）：
+  `module load compiler/dtk/26.04` 让 `rocminfo` 正常（它设 `HYHAL_PATH`，`env.sh` 没有），
+  但 `tblextr.py` 硬编码 `/opt/dtk-26.04/bin/rocminfo`，需把工具树复制到工作区后再改这一行。
+  历史失败路径（不要再试）：`$DTK/rocprofiler/bin/rocprof` 直接跑（路径坏）；
+  `rocprofv2 --kernel-trace` 小内存 OOM 且 `-d` 不落 CSV。补丁后的 v1 只提供 dispatch 计时，
+  **仅有 kernel 时间不能证明接近 roofline**。
 - **上游 `ProcessRunner.cpp` 曾假定 glibc ≥2.29**：昆山是 CentOS 7.6/glibc 2.17，
   已改版本判断；合并 upstream 后先在本集群编译 `OneFLOW_RuntimeObjects`。
 
@@ -164,7 +197,7 @@ aero 3.6e-2 在纯 host 两臂同样存在，是分区累加差异，非 device 
 - **SSH 密钥**：更换密钥后必须 `ssh-keygen -y -f <私钥> > <私钥>.pub` 重生成 `.pub`，
   否则 SSH offering 旧指纹→`Permission denied`。验证指纹用 `ssh-keygen -y -f` 管道，
   不要用 `ssh-keygen -lf <私钥>`（读 `.pub` 缓存，给假答案）。私钥权限 600。
-  新密钥 2026-11-27 下载，到期 **2026-12-27**；备份在 `~/.ssh/backup-20261127/`。
+  新密钥 2026-11-27 下载，**2026-12-27 到期**；备份 `~/.ssh/backup-20261127/`。
 - **shell 续行**：`VAR=... \` 中间插 `#` 注释会终止续行，env 全部丢失（作业 `129044654`
   计时全 0）。注释写在整条命令上方。
 - **门禁数值 fail 也要出报告**：`f2-main-solver-cross-backend-residual.sh` 捕获 `numeric_rc`
@@ -173,6 +206,26 @@ aero 3.6e-2 在纯 host 两臂同样存在，是分区累加差异，非 device 
   不支持 `--command`；`jobs` 不支持，用 `exec "squeue ..."`。
 - **并发提交会踩构建目录**：多个作业同时 `of-sync-src.sh` 删/建 `build/app` 导致 `.o.d` 缺失，
   二分实验串行提交。
+- **`make OneFLOW/fast` 不会重编 `codes/`**：`<dir>/fast` 是 CMake 的"仅本目录"目标，只重链
+  `main/src/OneFlow.cpp`。必须两步 `make OneFLOW_RuntimeObjects` 再 `make OneFLOW/fast`
+  （`scripts/build-app.sh` 已封好）。验证：`strings bin/OneFLOW | grep -c <新符号>`，没有就是没编进去。
+  **不要用 `strings | grep -q`**，在 `set -o pipefail` 下 grep 提前退出会让管道因 SIGPIPE 报失败，
+  把好二进制误判成 stale（本轮 `129284864` 踩过）。
+- **`of-sync-src.sh` 之后必须重新 configure**：它会删掉 `build/app`，直接 `build-app.sh` 报
+  `No such file`。顺序是 `build-accel.sh --configure-only`（**没有 `--sdk` 参数**，SDK 类型自动推断）
+  再 `build-app.sh`。`build-accel.sh` 不带 `--configure-only` 时只生成配置、不产出二进制，别只看 rc=0。
+- **`system/` 符号链接**：二进制靠 `FindSystemRoot()` 从 `bin/` 逐级向上找
+  `system/action/actionFileList.txt`；`build-accel.sh` 生成的 CMake 目录没有它，需在作业里
+  `ln -s <src>/system <build>/app/system`，否则 `Could not locate OneFLOW system directory`。
+- **能力报告默认不打印**：`HIP_BATCH_DIAGNOSTIC` / `HIP_STAGE_DIAGNOSTIC` 需要
+  `ONEFLOW_UNS_HIP_STAGE_DIAGNOSTIC=1`；门禁用 `ONEFLOW_XB_HIP_EXTRA_ENVS` /
+  `ONEFLOW_XB_CPU_EXTRA_ENVS`（分号分隔 `KEY=VALUE`）分别向两臂透传，不这样设备路径会显示
+  `batch_decision_enabled=unknown`、无法判定 mixed。
+- **OpenAPI 提交偶发超时 ≠ 作业没提交**：`submit`/`wait` 返回 `read operation timed out` 时，先
+  `scnet.py --region 11250 jobs` 查是否已入队（本轮 `129291705` 就是超时后实际在跑）。盲目重投
+  会造成重复作业。证据目录与作业名用 `<jobid>` 区分，不要手写实验名。
+- **`git archive` 不含 untracked 文件**：本轮新脚本没进快照，导致作业里跑不到；打包后要解包补入
+  再重打，或先 `git add -N`（注意与 `stash create` 冲突）。上传后核对本地/远端 sha256。
 
 ### 文档
 - **文档根改名连带目录级路径**：`doc/`→`docs/` 时除 markdown 链接外还要改 CI 的 `cd`、
@@ -180,48 +233,25 @@ aero 3.6e-2 在纯 host 两臂同样存在，是分区累加差异，非 device 
   `scripts/check-doc-paths.py` 覆盖两类错误。
 - **Living TODO 是活的 handoff**，phase plan 是长期计划，AI_CONTEXT 只做导航与当前状态；
   不要逐日堆积 slice 记录，证据放 `evidence/`，可复用经验放 `DEVELOPMENT_PRINCIPLES.md`。
+
+### bash 与协作
+- **bash `local` 同一语句内不能引用刚声明的变量**：`set -u` 下
+  `local tag="$1" dir="$EV/case-$tag"` 会报 `tag: unbound variable`——同一条 `local` 的多个赋值
+  是**同时求值**，必须分行写；互不引用的 `local a=$1 b=$2` 安全。后果不只报错：若这段在计时之后
+  执行，作业状态 FAILED 但数据已落盘且有效，先看 `summary.tsv` 是否完整再决定是否丢弃。
+  排查：`grep -n 'local .*=.*\$' script.sh`。
+- **作业脚本里 `mpirun ./rank.sh` 要求 `rank.sh` 与 cwd 同目录**：`rank.sh` 在 `$SCRIPTS` 下，
+  但 `mpirun` 的相对路径按**当前工作目录**解析，必须
+  `cp "$SCRIPTS/rank.sh" "$EV/rank.sh"; chmod +x` 后再 `cd "$EV"` 执行。漏了只在 mpirun
+  那一步失败（`could not access an executable: ./rank.sh`），前面的检查全过，容易误判为环境问题。
+- **多个 agent 共享工作树时不要用 `git add -A`**：会把别人未提交的改动扫进自己的提交。
+  提交前 `git status --short` 逐个确认归属，只 `git add <具体路径>`。已推送且混入时不要重写历史，
+  改用说明性提交澄清。
+
 ## 6. 本文维护规则
 
 - **不新建 dated handoff**：每次会话结束就地更新 §4（任务指针）和 §5（新坑）。
 - §1/§2 只在环境或固定路径变化时改，并同步 `runbook` 与 本文 §1。
 - 能力边界、性能数字、Phase A–F 进度不写进本文，避免与 todo 双份维护。
-
-45. **bash `local` 同一语句内不能引用刚声明的变量（2026-11-15，一天内踩了四次）**：
-    在 `set -u` 下，
-    ```bash
-    local tag="$1" dir="$EV/case-$tag"     # ✗ tag: unbound variable
-    ```
-    会失败——bash 把同一条 `local` 里的多个赋值视为**同时求值**，`$tag` 在展开时
-    还未定义。必须分行：
-    ```bash
-    local tag="$1"
-    local dir="$EV/case-$tag"               # ✓
-    ```
-    互不引用的同行赋值（`local a=$1 b=$2`）是安全的。
-    **后果不只是报错**：如果这段代码在计时之后才执行，作业会以 FAILED 收场
-    但**所有测量数据已经落盘且有效**——不要因为作业状态是 FAILED 就丢掉数据，
-    先看 `summary.tsv` 是否完整；也不要因为数据有效就忽略这个 bug。
-    排查顺序：`grep -n 'local .*=.*\$' script.sh` 找出所有同行引用。
-
-46. **作业脚本里 `mpirun ./rank.sh` 要求 rank.sh 与 cwd 同目录（2026-11-15，踩了两次）**：
-    `rank.sh` 在 `$SCRIPTS` 下，但 `mpirun` 的相对路径 `./rank.sh` 是相对**当前工作
-    目录**解析的。做法照抄别处脚本时容易漏掉这行：
-    ```bash
-    EV="$ONEFLOW_ROOT/evidence/probe/${SLURM_JOB_ID:-manual}/<name>"
-    mkdir -p "$EV"
-    cp "$SCRIPTS/rank.sh" "$EV/rank.sh"; chmod +x "$EV/rank.sh"   # ← 必须
-    # ... 之后 ( cd "$EV" && mpirun ... ./rank.sh ... )
-    ```
-    漏了会得到
-    `prterun was unable to launch ... could not access an executable: ./rank.sh`，
-    而且**只在 mpirun 那一步失败**，前面的检查全部通过，容易误判为"环境问题"。
-
-47. **多个 agent 共享工作树时不要用 `git add -A`（2026-11-16，自己犯的）**：
-    并行子 agent 都在同一个 checkout 里写文件，`git add -A` 会把**别人未提交的
-    改动**扫进自己的提交。实际后果：一次 SA 数学优化的提交里混进了 156 行的
-    头文件拆分重构，提交信息完全没提，后来者用 `git log` 查不到那次重构。
-    规则：
-    - 提交前先 `git status --short`，逐个文件确认归属；
-    - 只 `git add <具体路径>`，不用 `-A` / `.`；
-    - 如果发现已经混进去了且**已推送**，不要重写历史，改用说明性提交澄清，
-      并把这次的归属记在提交信息里。
+- 坑按主题分组（Device 路径 / 测量与工具链 / 集群作业 / 文档 / bash 与协作），
+  不再用连续编号；旧的「坑 12 / 19 / 31」等引用已全部改写成主题名。

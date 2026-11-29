@@ -1,6 +1,6 @@
 # OneFLOW 长期分阶段开发计划（accelerator 主线）
 
-> 2026-11-19 核对。本文维护完整路线、稳定编号和阶段退出门。
+> 2026-11-29 核对。本文维护完整路线、稳定编号和阶段退出门。
 > [Living TODO](oneflow-development-todo.md) 维护当前执行切片。
 > 集群流程见 [Kunshan CI](../../ci/kunshan/README.md)。
 
@@ -157,14 +157,16 @@ Phase A（执行模型）
   多区还要求设备 interface。`vismodel!=0` 时还需 `ONEFLOW_ALLOW_VISCOUS_HIP_GRADIENT=1`
   显式 opt-in（与 batch 的 `ONEFLOW_ALLOW_VISCOUS_HIP_BATCH` 独立）。
   历史 Barth 对照差约 `1.1e-6`，超过当时的 `1e-12` 门槛。关闭限制器仍是该验收基线的配置。
-  **多区粘性下的设备梯度数值仍未通过**：已二分定位到该链（见 Living TODO B.4.1 L4），
-  单区 full-dev 200 步则已通过。
+  **多区粘性下的设备梯度数值仍未通过**：早期二分指向梯度链，但 2026-11-29 六次集群实验
+  （见 Living TODO `B.4.1 L4`）把根因收敛到 **host LU-SGS 更新的状态所有权**——host 算出的 q
+  被其后的 device→host 镜像刷新覆盖，残差从第 3 步冻结；把刷新移到更新循环之前后 aero 已逐位
+  一致、冻结消失，但第 3 步 NaN 未解。单区 full-dev 200 步仍通过。
 - **独立的粘性与 SA hook**。`UNsVisFlux::CalcVisFluxHip` 要求五方程、VIS_STD、
   非等温壁和必要字段。条件不满足时走主机粘性循环。
   `test/cfd/m6wingroe_sa` 使用 Roe、LU-SGS 和 SA；单 zone / 单 rank 的完整设备链
   已通过 200 步跨后端验收（`129048798`，residual `3.2e-20`、aero `0`，见 Living TODO B.4.1 L3）。
-  多区（8 zone / 8 rank）的 full-dev 仍未通过，已定位到 device 梯度链；纯 device flux
-  臂数值正确（`129083701`）。性能口径：单区 2.42× 是 1 核 / 1 DCU，与 8:1 不可比。
+  多区（8 zone / 8 rank）的 full-dev 仍未通过，根因见上条（state 所有权，非梯度内核）；纯
+  device flux 臂数值正确（`129083701`）。性能口径：单区 2.42× 是 1 核 / 1 DCU，与 8:1 不可比。
   写回门禁以 `SELFCHECK result=PASS|FAIL` 判定：先统计非有限值，再比相对误差，
   并同时看面归一化差与绝对差；只有相对误差的旧日志不能证明通过。
   当前切片与证据见 [Living TODO](oneflow-development-todo.md)。
@@ -177,6 +179,11 @@ Phase A（执行模型）
 | B.4 | 湍流：SA（1 方程）优先，SST 可选；`turb` solver 与主 solver 的 task 交互 | B.3 | `codes/turb`、`codes/uturb`、`system/turb` 字段 |
 | B.5 | 隐式：LU-SGS 设备化（下/上扫、`dq` 交换、与 halo 的依赖），再评估双时间 | A.4 | `NsLusgs`、`ULhs`、`LhsTaskReg` |
 | B.6 | 多重网格：restrict/prolong 的设备化，或显式声明"只加速 finest grid，粗网格留 host" | A.4 | `codes/multigrid` |
+
+**B.5 现状（2026-11-29）**：主控 LU-SGS **仍是 host 代码**（`codes/uns/src/UNsLusgs.cpp`、
+`codes/ns/src/NsLusgs.cpp` 无 device 实现），是 full-dev 下 HIP 侧最大单项（52.7%）。
+Living TODO 的 `B.5.1`（立项决策与层数测量）、`B.5.2`（同步开销）、`B.5.3`（长步数 / 多 rank）
+是该项的当前入口；立项前必须先测准确的依赖层数，再判断按层并行的 kernel 启动开销是否值得。
 
 准入门（每个子项都必须先过）：
 1. 单点数值契约（scheme/limiter 的 CPU vs device 单元测试，≤1e-14）；
@@ -237,6 +244,12 @@ Phase A（执行模型）
 ## 2.1 编号和验收拆分
 
 父项用 `A.1`，子项用 `A.1.1`。编号在 Living TODO 中原样复用。每个父项的子项和对应阶段退出门均保留独立证据。旧记录的 `B3` 对应 `B.3`，`B-exit` 对应 `B.7`。H1/H2 是历史调查编号。
+
+历史编号歧义已收口：LU-SGS 设备化与同步/长跑测量一律用 **`B.5.x`**（计划中 `B.5` 是隐式 LU-SGS）；
+`B.4.x` 只指 SA 湍流（`B.4.1` 边界/对称面、`B.4.2` SA 全链路、`B.4.3` HIP 开关语义）。
+2026-11-28 之前的文档曾用 `B.4.4`~`B.4.6` 指 LU-SGS 与同步项，已在 Living TODO 中改正。
+另外，Living TODO 的 `B.4.1` 实际对应本计划的 **`B.3.3`**（多区边界契约）；证据名 `b41sym`
+保持不变是为了不打断证据链。
 
 ### Phase A
 
@@ -386,7 +399,7 @@ Phase A（执行模型）
 | 文档 | 已有结论 | 本文新增 |
 |---|---|---|
 | `docs/plans/oneflow-development-todo.md` | 当前进行中的任务与验收证据 | 阶段取舍以本文为准，勾选与证据以 todo 为准，编号与本文一致 |
-| `doc/architecture/oneflow-1d-euler-dcu-architecture-audit-20260904.md` | backend-neutral 接入方案、state key、调用边界 | 把该方案升格为长期阶段主轴（Phase A.4） |
+| `docs/architecture/oneflow-1d-euler-dcu-architecture-audit-20260904.md` | backend-neutral 接入方案、state key、调用边界 | 把该方案升格为长期阶段主轴（Phase A.4） |
 | `docs/plans/oneflow-euler-optimization-plan.md` | "stateful NoTrace 才是性能路径"（trace 2x vs 驻留 100x+） | 在 3D 复现同一结论：执行模型优先于 kernel |
 | `docs/runbooks/oneflow-dcu-porting-playbook-20260903.md` | 移植方法论（契约→或修→门禁→benchmark） | 作为每个 Phase 子项的验收流程模板 |
 | `docs/handoff/oneflow-current-handoff.md` | 环境、固定路径、启动顺序、坑（living，每次会话就地更新） | 其 §4 任务指针对应 Living TODO 当前切片 |

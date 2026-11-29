@@ -233,9 +233,11 @@ METIS 需自编译、HIP 构建需以环境变量导出 `CMAKE_PREFIX_PATH`、�
 
 ## 7. 原始数据位置
 
-集群侧（`/public/home/luql/.scnet-hpc/oneflow-regression-20260913/`）：
+本次测量的产物保存在集群侧 run root（`<workspace>/evidence/` 下的当轮证据目录），按 suite 分目录：
 
-- `artifacts/121982636/`：CPU 回归、port CPU contract test、环境记录；
-- `artifacts-dcu/121984118/`：DCU contract test、单卡 stateful benchmark；
-- `artifacts-cpu-mpi/121984941/`：32-rank CPU MPI benchmark；
-- `artifacts-dcu-mpi/121985687/`：1-rank/4-rank DCU MPI benchmark。
+- `artifacts/<jobid>/`：CPU 回归、port CPU contract test、环境记录；
+- `artifacts-dcu/<jobid>/`：DCU contract test、单卡 stateful benchmark；
+- `artifacts-cpu-mpi/<jobid>/`：32-rank CPU MPI benchmark；
+- `artifacts-dcu-mpi/<jobid>/`：1-rank/4-rank DCU MPI benchmark。
+
+具体 jobid 与主机名属于私有集群元数据，不写入仓库；需要时在集群侧按日期目录反查。

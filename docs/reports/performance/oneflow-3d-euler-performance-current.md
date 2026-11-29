@@ -1,10 +1,13 @@
 # OneFLOW 3D Euler 主求解器 DCU 性能报告（当前）
 
-> 状态：首份 3D 主求解器性能报告，替换 `doc/plans/oneflow-development-todo.md` 中的
+> 状态：首份 3D 主求解器性能报告，替换 `docs/plans/oneflow-development-todo.md` 中的
 > 临时数字。测量日期 2026-11-02。
 > 范围：受限无粘 3D 路径（五方程 / Lax–Friedrichs / `ilim=0` / `vismodel=0` /
-> 稳态显式三阶段 RK / 1 rank 1 zone）。本报告不代表粘性、湍流、Roe、LU-SGS、
+> 稳态显式三阶段 RK / 1 zone 与 8 zone）。本报告不代表粘性、湍流、Roe、LU-SGS、
 > 多重网格、双时间或多卡路径已完成 DCU 验证。
+> 2026-11-29 状态注记：粘性/SA 设备链目前只在 1 zone / 1 rank 通过 200 步跨后端门禁，
+> 8 zone / 8 rank 仍因 device 梯度数值不一致未通过；因此本报告的无粘数字仍有效，
+> 但不可外推到旗舰粘性算例。当前状态见 `docs/plans/oneflow-development-todo.md`。
 
 ## 1. 结论摘要
 
@@ -152,8 +155,8 @@ bash scripts/gate.slurm             # trace + 200 步跨后端 + 稳定性
 bash scripts/cpu-regression.slurm   # CPU 五算例 normal/strict
 ```
 
-关键开关与含义见 `doc/plans/oneflow-development-todo.md` §6 与
-`doc/handoff/oneflow-current-handoff.md` §5。
+关键开关与含义见 `docs/plans/oneflow-development-todo.md` §6 与
+`docs/handoff/oneflow-current-handoff.md` §5。
 
 ## 8. 口径纪律
 
@@ -162,4 +165,4 @@ bash scripts/cpu-regression.slurm   # CPU 五算例 normal/strict
 - 1 DCU 槽按 8 核计；
 - 探索性单作业数据只进待办文档，不进本报告；
 - 本报告为 Markdown 源；如需 HTML 版本，按
-  `doc/reports/README.md` 的命名规则同 stem 生成。
+  `docs/reports/README.md` 的命名规则同 stem 生成。

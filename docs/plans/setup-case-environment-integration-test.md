@@ -401,8 +401,8 @@ legacy files
 Each stage should declare its input/output representation, invariants, units
 where applicable, ownership, side effects, lifecycle scope, and failure policy.
 The proposed machine-readable starting point is
-`doc/specs/computation-unit.schema.json`; the design discussion is in
-`doc/source/evolutionary_computation_architecture.rst`. These are architectural
+`docs/specs/computation-unit.schema.json`; the design discussion is in
+`docs/source/evolutionary_computation_architecture.rst`. These are architectural
 proposals, not a claim that a plugin runtime already exists.
 
 Short term, stabilize the real control reader and its test seam. Medium term,
@@ -600,13 +600,13 @@ the separation between case teardown and process finalization.
 
 ## Documentation ownership decision
 
-Keep implementation plans in `doc/plans/`, separate from the published
-Sphinx knowledge base in `doc/source/`. A plan is allowed to contain
+Keep implementation plans in `docs/plans/`, separate from the published
+Sphinx knowledge base in `docs/source/`. A plan is allowed to contain
 hypotheses, sequencing, risks, acceptance criteria, and unresolved questions.
 The source manual should describe the current architecture and verified
 behavior, mathematical/algorithmic explanations, and stable design contracts.
 When a plan item is completed, promote its durable conclusions into the
-relevant `doc/source` page and retain only useful decision history and
+relevant `docs/source` page and retain only useful decision history and
 remaining actions in the plan. Link the two; do not duplicate them wholesale.
 
 ## 2026-10-30 follow-up: production dependency boundary inspection
@@ -753,7 +753,7 @@ R1 remains **Partial**. This is the first test that composes the real manifest r
 
 ## 2026-10-30 follow-up: database API contract documentation
 
-The database API now has source-level documentation for type-erased storage, typed access preconditions, const/mutable read symmetry, ownership, and borrowed lookup lifetime. A Sphinx page `doc/source/database_architecture.rst` describes the `DataBase -> DataPara -> DataEntry -> DataObject -> TDataObject<T>` ownership chain, same-key update behavior, field pointer registry distinction, serialization boundary, and the tested configuration-ingestion path. The ingestion test now exercises both mutable and const scalar reads. User-reported 978/978 is the pre-change baseline for this documentation/API slice; revalidate the new exact HEAD before treating it as passing. Full `ReadControlInfo` and Case lifecycle coverage remains open.
+The database API now has source-level documentation for type-erased storage, typed access preconditions, const/mutable read symmetry, ownership, and borrowed lookup lifetime. A Sphinx page `docs/source/database_architecture.rst` describes the `DataBase -> DataPara -> DataEntry -> DataObject -> TDataObject<T>` ownership chain, same-key update behavior, field pointer registry distinction, serialization boundary, and the tested configuration-ingestion path. The ingestion test now exercises both mutable and const scalar reads. User-reported 978/978 is the pre-change baseline for this documentation/API slice; revalidate the new exact HEAD before treating it as passing. Full `ReadControlInfo` and Case lifecycle coverage remains open.
 
 
 ## 2026-10-30 continuation: configuration-ingestion failure contracts
