@@ -46,6 +46,11 @@ void NsCalcGamaT(int flag);
 // pulls only the boundary-adjacent owned cells, which is all the per-step
 // aerodynamic-force and pressure-coefficient readers touch.
 void NsRefreshHostStateMirror();
+// ONEFLOW_TRACE_POINTS diagnostic: count host ghost cells whose mirror state
+// is still zero (gamma, density, both viscosities), split into boundary and
+// interface ghosts, and print them under the given tag.  Read-only; off by
+// default.  The 8-zone LU-SGS NaN was traced to such ghosts (job 133085783).
+void NsTraceZeroGhostCensus( const char * tag );
 // True when the HIP resident state owns the newest flow field.  Host-derived
 // bookkeeping (restart history levels, visualization staging) must be rebuilt
 // from the pulled-back field in that case, because the device chain never

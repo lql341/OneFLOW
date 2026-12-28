@@ -2,23 +2,29 @@
 
 本页跟踪 [Phase Plan](oneflow-development-plan.md) 的当前切片。父项和子项沿用计划编号；更细的执行步骤记在对应子项下。当前验收完成后移出本页，将复验结论和证据索引留在计划或对应报告。
 
-## 当前状态（2026-12-28 核对）
+## 当前状态（2026-12-28 第二轮：L4 NaN 已定位）
 
-分支 `dev`，与 `origin/dev` 同步，工作树干净。2026-12-28 已把 origin/master（`d9b1a5cef`，
-2026-12-24 tip）合并入 `dev`，合并提交 `896be48b3`：1032 文件（+147960/−3568），全部来自
-master 的 hexin 线（CI workflow、geometry/mesh/io/partition 等）。**合并未触 `codes/accel/`、
-`codes/ns/`、`codes/uns/` 与 `ci/kunshan/`（diff 为空），加速主线数值基线不变**；
-下次集群验证以合并后的 HEAD 为基线重新构建。AGENTS.md §F 已随合并更新（按 delivery batch
-打包提交，仍要求分清 review/revert 边界）。本页 2026-11-29 的集群诊断仍是最近一轮集群工作，
-收口为两个提交：`b8c5748c7`（`UNsUpdate.cpp` q 回刷顺序修复 + `ci/kunshan/` 两个工具与门禁
-参数）、`29ee00237`（本页 / Phase Plan / AI_CONTEXT / handoff 等文档）。文档提交后 HEAD 会
-继续前移，**当前 SHA 一律以 `git rev-parse --short HEAD` 为准**，不要把本页的 SHA 当成
-实时值。更早的代码基线是 `7b97d2b52`，文档基线 `824c352cf`。
+分支 `dev`，工作树干净。2026-12-28 上午已把 origin/master（`d9b1a5cef`）合并入 `dev`（`896be48b3`），
+下午在同一 HEAD（`adcccbe96`）上做了 **B.4.1 L4 的 NaN 诊断轮**：**只改诊断输出、不动一行数值逻辑**，
+五个昆山作业把 step 3 `-nan` 收敛到**单一根因**（见 L4 的新小节）。诊断改动（`UNsUpdate.cpp` /
+`NsUpdate.cpp` / `NsRhs.cpp` / `UNsLusgs.cpp` 的一组 `ONEFLOW_TRACE_POINTS` 输出，加 `Grad.cpp` /
+`UNsInvFlux.cpp` / `UNsVisFlux.cpp` 的探针越界守卫）与本轮文档同一个 delivery batch 提交；
+修复**尚未开始**，8 zone 仍 fail，**不得声称 8 zone 通过、不得引用 8:1**。**当前 SHA 一律以
+`git rev-parse --short HEAD` 为准**。上一次数值改动仍是 2026-11-29 的 `b8c5748c7`（q 回刷顺序）。
+
+**合并后的两点事实（本轮首次在合并后 HEAD 上重建时测得）**：(1) 全量构建通过（sync 3 min +
+configure/build 4 min），`codes/accel|ns|uns|residual|implicit` 与 11-29 完全相同；
+(2) **CPU oracle 的 8 zone 残差与 `129295049` 相比在 ~1e-10 相对量级上不同**（如 step 3
+`5.35216665781478e-06` → `…06780705e-06`），来源是合并带入的 `codes/geometry`（101 文件）或
+`codes/CMakeLists.txt`（host CXX flags 现为 `-fopenacc -foffload=disable`）。门禁两臂在同一作业同一二进制上比较，
+不受影响；**但跨合并线的残差数字不可直接对比**。
 
 **集群接入（2026-12-28 实测）**：OpenAPI（`--region 11250`）可用、队列空；SSH 后端在当前
 环境不可用——本机 `~/.ssh/config` 无 `kseshell`/`zzeshell` 条目、无对应密钥，文档记录的
 2026-11-27 那对密钥已于 **2026-12-27 到期**。日志查看改走 OpenAPI `logs --path`，或先重装
-密钥再恢复 SSH 交互诊断（备份说明见 handoff §1）。
+密钥再恢复 SSH 交互诊断（备份说明见 handoff §1）。本轮补充：`wait --wait-timeout` 上限 **600 s**
+（超过被拒、静默返回），长作业用多轮 `wait`；`jobs` 列表有滞后（终态作业仍显示 active、
+新作业可能暂缺），**状态以 `job <id>` 为准**。
 
 **本页就是加速器主线的活 handoff**：当前状态、活动切片和证据索引都在这里；固定路径/命令见
 [当前交接](../handoff/oneflow-current-handoff.md) §1–§3，坑见 §5，导航与当前摘要见
@@ -47,9 +53,10 @@ sha256）→ 作业内 `of-sync-src.sh` 解包 → `build-accel.sh --configure-o
 是否其实已提交，再决定是否重试，禁止无脑重投。8 rank / 1 DCU 用 `--nodes 1 --cpus 8 --dcus 1
 --memory 27G --queue kshdnormal`（32G 会被 DefMemPerCPU 拒）。
 
-**当前焦点**：B.4.1 的 L1–L3（1 zone / 1 rank）已全过；8 zone / 8 rank full-dev 已收敛到
-state 所有权问题（详见 L4）：q 回刷顺序修复让 aero 逐位一致、冻结消失，但第 3 步 NaN 未解，
-residual 仍 fail。**未 pass 前不报 8:1 加速比。**
+**当前焦点**：B.4.1 的 L1–L3（1 zone / 1 rank）已全过；8 zone / 8 rank full-dev 的第 3 步
+`-nan` **已定位到单一根因**（HIP 多区接口路径把未交换的接收缓冲 unpack 进 host 接口 ghost，
+γ=0/ρ=0 的 ghost 在 host LU-SGS 上扫掠里产生 `0/0`，详见 L4 的 2026-12-28 小节）。下一步是
+**一处修复 + 重跑 8 zone 三判据门禁**；**未 pass 前不报 8:1 加速比**。
 
 ## 历史基线（2026-11-22 轮次，只作对照）
 
@@ -107,10 +114,41 @@ residual 仍 fail。**未 pass 前不报 8:1 加速比。**
 
   - **已确认的根因**：`UNsUpdate::UpdateFlowField()` 因 `UseHipDeviceStateUpdate()` 对 `vismodel!=0` 返回 false 而走 host 路径；该路径逐单元算出新 q 写入 host 场后，紧接着的 `NsRefreshHostStateMirror()`（`codes/ns/src/NsRhs.cpp:111`，经 `RefreshHostPrimitiveState()`）做 **device→host** 覆盖，把刚算出的更新抹回旧设备值；`NotifyHostFieldStateModified()` 只 bump generation、不写设备。结果每步更新都被抵消，残差从第 3 步冻结、`state_update=0`。
   - **已证实有效的修复（提交 `b8c5748c7`）**：把 `NsRefreshHostStateMirror()` 移到 host 更新循环**之前**让 host 读到当前 q，循环后只保留 `NotifyHostFieldStateModified()`。作业 `129295049`：aero `3.89e-2 → 0.0`、residual `1.4e-4 → 2.09e-10`、冻结消失。
-  - **仍未解决**：第 3 步起 `-nan`，residual 仍 fail。`UNsInvFlux.cpp` / `UNsGrad.cpp` 的梯度同步实验（`129295463`）无效已回退，未进入提交；`b8c5748c7` 只包含 `UNsUpdate.cpp` 这一处数值改动。
-  - **NaN 的可能机制（未证实；2026-12-28 代码核对后存疑）**：原假设是 `NsRefreshHostStateMirror()` 刷 q 后调用 `NsCalcGamaT()` 用 **host 梯度 `dqdx`** 算 gamma（`RefreshHostPrimitiveState()`（`HipFluxBackend.hip:5210`）只刷 q、不刷梯度）。2026-12-28 核对当前代码：`NsCalcGamaT()`（`codes/ns/src/NsRhs.cpp:73`）非 chem 分支用常量 `nscom.gama_ref` + 刷后的 q 算温度，chem 分支为空，**不读 `dqdx`**——假设与现码不符，是否成立以 trace 数据裁决，不得按它直接改码。
-  - **trace 现状（2026-12-28 核对）**：`UNsUpdate.cpp` 的 `ONEFLOW_TRACE_POINTS` 分支（约 :283）被 `Iteration::outerSteps <= 2`、固定 `probeCell=254656`、最多 8 条输出限制——**NaN 从第 3 步开始，现有 trace 抓不到失败现场**；扩展时必须放开步数限制。
-  - **下一步（按证据，不叠加假设）**：先定位第 3 步 NaN 的字段与单元——扩展 `ONEFLOW_TRACE_POINTS`（`UNsUpdate.cpp`）打印 NaN 步的 `q`/`dq`/`gama`/`timestep`，或让 `NsUpdate::CalcFlowField()` 的非物理分支（`codes/ns/src/NsUpdate.cpp:65`，当前只对固定探针 `DumpProbeInfo()` 后静默 `SolutionFix()`）报出 cell/field/value。拿到位置后再改代码，改完重跑 8 zone 门禁才算验证。**residual pass 之前不得声称 8 zone 已通过、不得引用 8:1。**
+  - **2026-12-28 诊断轮（昆山 8 rank / 1 DCU，HEAD `adcccbe96` + 诊断输出，数值逻辑零改动）——
+    第 3 步 `-nan` 已定位到单一根因**，证据 `evidence/gate/<jobid>/`，`trace-lines.txt` 用
+    `ci/kunshan/summarize-nan-trace.py` 汇总：
+
+    | 作业 | 改动 / 目的 | 结果 |
+    |---|---|---|
+    | `133080823` | 第一版 trace（仅放开步数限制） | CPU 臂 **SIGABRT rc=134**：既有 `TRACE_INVF` 等读固定探针 254656，8 zone 每 rank 场长 ~4.4e4，**GCC 16 libstdc++ 默认对 `vector::operator[]` 断言**。给 `Grad.cpp`/`UNsInvFlux.cpp`/`UNsVisFlux.cpp` 6 处加范围守卫 |
+    | `133082409` | 守卫 + 更新入口 census | step 2 更新入口：`q/gama/timestep` 有限，**`dq` 全 NaN（184320 = 36864×5，rank 4 为 7476 cell）**，位模式 `0x7ff8…`；但残差用了错名 `"rhs"`（注册名是 `res`）→ `nf_rhs=0` 是假阴性 |
+    | `133084154` | 正确残差名 + 全部 LU-SGS 输入 + `TRACE_RHS` 逐项 | step 2：`res`（INV/VIS/SRC 三处）、梯度、`visl/vist`、`invsr/vissr/impsr` **全部有限**，仍只有 `dq` NaN |
+    | `133084948` | LU-SGS 序列四个 census + 写时刻首病 cell | `LOWER_END` 干净、`UPPER_INIT` 干净、**`UPPER_END` 才 NaN**；首个 NaN 写在 **上扫掠第一个 cell（36863）**，其 `rhs/impsr/邻居 dq` 全有限 → NaN 来自 face 级量 |
+    | `133085783` | 面循环末 `rhs0` 非有限时打印该面全部输入 | **8/8 rank 首病面的 ghost 邻居 `gama_rc=0`、`visl_rc=vist_rc=0`；4 个 rank 该 ghost `q` 也全零**。γ=0 ⇒ `c²=0` ⇒ Roe 权重 `x1=0/0`；ρ=0 ⇒ Roe 平均 `p/ρ=0/0`。**NaN 是 host 算出来的**（`-nan`/0xfff8 为 x86 不定值），step 3 的 `0x7ff8` 只是 NaN 上传设备再镜像回来的载荷 |
+    | `133087153` | 零态 ghost census，四个时点 | `CALC_BOUNDARY_END`(step 1) 全好 → **`LUSGS_LOWER_INIT`(step 2) 接口 ghost 段被清零**（rank 0 γ0=4785；rank 5 γ0=ρ0=**3796 = 该 zone 的 nIFaces**）；`UPDATE_PRE` 时 `NsRefreshHostStateMirror`+`NsCalcGamaT(F_GHOST)` 已把 γ 刷回 1.4，粘性仍 0；`CalcBoundary` 末再重建 |
+
+    **根因（Verified：五级 census + 代码路径）**：HIP 多区路径里 `CUpdateInterface::SwapInterfaceData`
+    按 `HostInterfaceSkipped()`（`HipSkipHostInterfaceExchange()`，HIP 后端默认真）**跳过了填
+    `INTERFACE_DATA` 接收 dataBook 的 host MPI 交换**；但 `UploadInterfaceData`/`DownloadInterfaceData`
+    的逐字段 pack/unpack 只看 `ComputeSkipHostFieldPack()`，它对粘性算例**一律 false**，于是
+    `DownloadInterfaceValue` 仍把**本轮从未被交换填充的接收缓冲 scatter 进 host 接口 ghost**
+    （`inter.txt` 的 `q/tempr/gama/visl/vist`，与被清零集合严丝合缝）。设备侧
+    `ExchangeHipInterfaceQ` 只修复**设备** ghost q，不修复 host 的 γ/visl/vist。host LU-SGS 是
+    上扫掠第一个访问 ghost 邻居的阶段，于是 `0/0` 从 cell `nCells-1` 开始灌满 `dq` → `q` → 残差。
+    1 zone 没有接口、不触发交换，所以 200 步全过。旧的「stale 梯度→gamma」假设**证伪**（γ 不来自梯度，是零填充）。
+
+  - **仍未解决**：residual 仍 fail；**修复尚未开始**。`b8c5748c7` 只包含 `UNsUpdate.cpp` 这一处数值改动。
+  - **下一步（修复一处，然后门禁）**：让 host 接口 pack/unpack 与交换决定一致——在
+    `InterfaceTaskReg.cpp` 的 `UploadInterfaceData`/`DownloadInterfaceData` 字段循环把
+    `HostInterfaceSkipped()` 纳入跳过条件（或等价地让 `ComputeSkipHostFieldPack` 在该模式下为真），
+    host 接口 ghost 交由既有镜像链维护（q 由 D2H 刷新、γ 由 `NsCalcGamaT(F_GHOST)`、粘性由
+    `CalcLaminarViscosity(F_GHOST)`）。改完先跑 8 zone 8 步 trace 确认 `TRACE_ZEROGHOST` 的 γ0/ρ0 为 0、
+    无 `FACENAN`，再跑 20/200 步三判据门禁并补 CPU 五算例。**residual pass 之前不得声称 8 zone 已通过、不得引用 8:1。**
+  - **可复用诊断（已入库）**：`ONEFLOW_TRACE_POINTS` 现在覆盖 NaN 首现步（`ONEFLOW_TRACE_MAX_STEPS`，
+    默认 16），打印 `q/dq/res/gama/timestep` 探针行 + 全输入非有限 census + 首病 cell 行；
+    `TRACE_RHS` 逐项、`TRACE_LUSGS` 四点、`FACENAN` 面行、`TRACE_ZEROGHOST` 零态 ghost；`NsUpdate::CalcFlowField()`
+    的非物理分支报出 cell/field/value（含 NaN——原守卫 `<= 0` 对 NaN 恒假、从不触发）。**8 zone 必设
+    `ONEFLOW_TRACE_PROBE_CELL`**（默认 254656 是 1 zone 的 cell id）。
   - [x] `HipBoundarySupported` 的 `vismodel!=0` 硬拒绝已去掉（`codes/ns/src/NsSolverImp.cpp`，提交 `ab7a40fa8`）；kernel 补 viscous 壁面、symmetry ghost、bcQ 覆盖所有 BC。
   - [x] `bnd_kernel 2.78 / bnd_ghost_copy 10.04 / boundary_device 89.19ms`，`boundary_calc_face_bc` 归零；aero max_rel=0。
   - [x] **已排除 SA 移植的影响**：SA 设备化前后 res/turbres 逐位相同，证明这 1.808e-12 来自 NS 非壁面 BC，与湍流无关。
@@ -189,6 +227,7 @@ residual 仍 fail。**未 pass 前不报 8:1 加速比。**
 - **B.4.1 收口（symmetry ghost）**：`evidence/gate/128965585-b41sym`（L1 20 步）、`evidence/gate/128967034-b41sym`（200 步）
 - **B.4.1 L2/L3（full-dev）**：`evidence/gate/129045272-b41sym`（20 步，三判据 yes）、`evidence/gate/129048798-b41sym`（200 步，residual 3.2e-20 / aero 0）
 - **B.5.1 full-dev 基线**：同 `129048798`，LU-SGS 占 HIP 顶层 52.7%，端到端 2.42×
+- **B.4.1 L4 NaN 诊断轮（2026-12-28，HEAD `adcccbe96` + 诊断输出）**：`evidence/gate/133082409`（step 2 `dq` 全 NaN）、`133084154`（LU-SGS 全部输入有限）、`133084948`（上扫掠首 cell）、`133085783`（面行：γ=0 ghost）、`133087153`（零态 ghost 时序）；`133080823` 是探针越界 abort 的反例。
 - **混合路径反例（勿当基线）**：`evidence/gate/128983927-b41sym`，只设 batch allow，`gradient_kernel=0`
 - **SA 全链路**：`128693499-saport`（首版，b13r2n04）、`128694886-saport`（去无用上传后，b13r3n03）
 - 早期粘性：`xb-*` 历史作业（§5 早期记录已随 2026-11-28 文档收口删除，见下方历史快照链接）；H1/H2 与网格阶梯同理
@@ -196,8 +235,9 @@ residual 仍 fail。**未 pass 前不报 8:1 加速比。**
 ## 接手第一条命令
 
 集群作业脚本在集群侧 `<workspace>/scripts/`（不入库）。本轮已备好可直接复用的工具：
-`of-gradfix.slurm`（sync→configure→build→8 zone 门禁全流程）、`f2-gradient-viscous-multizone-gate.sh`
-（仓库内可复现门禁）、`compare_state_trace.py`（两臂 q 场比对）。路径用 runbook 的 `<workspace>`
+`of-gradfix.slurm`（sync→configure→build→8 zone 门禁全流程）、`of-nantrace.slurm`（同流程，8 步、两臂
+开 `ONEFLOW_TRACE_POINTS`，产出 `trace-lines.txt`）、`f2-gradient-viscous-multizone-gate.sh`
+（仓库内可复现门禁）、`compare_state_trace.py`（两臂 q 场比对）、`summarize-nan-trace.py`（trace 行汇总表）。路径用 runbook 的 `<workspace>`
 约定，仓库里不写账号与绝对路径。
 
 ```bash
@@ -238,5 +278,13 @@ python3 $SKILL --backend ssh --cluster kseshell exec \
 - 能力报告（`HIP_BATCH_DIAGNOSTIC` / `HIP_STAGE_DIAGNOSTIC`）需 `ONEFLOW_UNS_HIP_STAGE_DIAGNOSTIC=1`
   才打印；门禁用 `ONEFLOW_XB_HIP_EXTRA_ENVS` / `ONEFLOW_XB_CPU_EXTRA_ENVS` 透传（分号分隔）。
 - memory 上限 27G（32G 被 DefMemPerCPU 拒）。作业名固定 `of-<purpose>`，证据目录 `evidence/gate/<jobid>/`。
+- **`ONEFLOW_TRACE_POINTS` 的默认探针 254656 是 1 zone 的 cell id**：分区网格上越界，GCC 16 的 libstdc++
+  默认断言 `vector::operator[]` → SIGABRT rc=134（`133080823`）。8 zone 必设 `ONEFLOW_TRACE_PROBE_CELL`
+  （如 1000）；既有 6 处读点已加范围守卫。
+- **NS 残差的注册名是 `res`，不是 `rhs`**（`system/ns/alloc/unsteady.txt`）。`GetFieldPointer(grid,"rhs")`
+  静默返回 nullptr，任何“残差非有限计数 = 0”都可能是没扫到；用 `FieldHome::GetResidualField()`。改普查
+  非有限值时**也要数零**：γ=0/ρ=0 的 ghost 是有限值，却能算出 `0/0`。
+- **HIP 臂一旦 NaN，`ResidualTask` 的 `NotANumber` Fatal 让 rc=1**，门禁脚本 `set -e` 直接退出，
+  不写 `cross-backend.tsv`/`device-path.txt`——诊断作业要自己先把 `trace-lines.txt` 落盘（`of-nantrace.slurm` 已这样做）。
 
 [历史 Living TODO 快照](https://github.com/lql341/OneFLOW/blob/1eee55499a69e6b9bc7dadf28188f484af0fc983/docs/plans/oneflow-development-todo.md)保留原章节、测量口径和证据位置。

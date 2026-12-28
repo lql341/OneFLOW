@@ -366,6 +366,9 @@ void NsCalcBoundary( StringField & data )
         ScopedStageTimer timer( "boundary_viscosity_ghost" );
         CalcLaminarViscosity( F_GHOST );
     }
+    // ONEFLOW_TRACE_POINTS diagnostic (read-only): host ghosts still zero after
+    // the boundary stage.
+    NsTraceZeroGhostCensus( "CALC_BOUNDARY_END" );
 }
 
 void NsCalcTimeStep( StringField & data )

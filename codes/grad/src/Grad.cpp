@@ -58,7 +58,13 @@ void Grad::CalcGrad()
     // Optional CPU-vs-HIP numerical trace at the host gradient entry (off by default).
     const bool traceOn = std::getenv( "ONEFLOW_TRACE_POINTS" ) != nullptr;
     static int gradPrintCount = 0;
-    if ( traceOn && Iteration::outerSteps <= 2 && gradPrintCount < 8 )
+    // 254656 is a 1-zone cell id; on a partition the field is shorter and
+    // libstdc++ 16 asserts on the out-of-range subscript, so skip the probe
+    // rows entirely there.
+    const bool probeInRange = traceOn && q != nullptr && q->GetNEqu() > 0
+        && 254656 < static_cast< int >( ( * q )[ 0 ].size() );
+    if ( traceOn && Iteration::outerSteps <= 2 && gradPrintCount < 8
+         && probeInRange )
     {
         ++gradPrintCount;
         const int probeCell = 254656;
@@ -79,7 +85,8 @@ void Grad::CalcGrad()
             ONEFLOW::CalcGradGGCellWeight( ( * q )[ iEqu ], ( * dqdx )[ iEqu ], ( * dqdy )[ iEqu ], ( * dqdz )[ iEqu ] );
         }
     }
-    if ( traceOn && Iteration::outerSteps <= 2 && gradPrintCount <= 8 )
+    if ( traceOn && Iteration::outerSteps <= 2 && gradPrintCount <= 8
+         && probeInRange )
     {
         const int probeCell = 254656;
         std::cout << std::setprecision( 17 );

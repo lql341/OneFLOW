@@ -1,7 +1,7 @@
 # OneFLOW 交接（living）
 
-> 2026-12-28 核对。工作分支 `dev`，当前接手项为 B.4.1 的多区（8 zone / 8 rank）state 所有权
-> 问题（q 回刷修复后 aero 已逐位一致，剩第 3 步 NaN）；B.5.1 LU-SGS 是待决策的性能项。
+> 2026-12-28（第二轮）核对。工作分支 `dev`，当前接手项为 B.4.1 的多区（8 zone / 8 rank）L4：
+> 第 3 步 NaN 已定位到单一根因（host 接口 ghost 被未交换的接收缓冲清零），待一处修复；B.5.1 LU-SGS 是待决策的性能项。
 > 历史测量和旧章节从 Living TODO 的证据索引进入。
 
 > **这是唯一的交接文档，就地更新，不再按日期新建。**
@@ -16,7 +16,8 @@
 ## 0. 60 秒上手
 
 1. 读 `AGENTS.md`（分支模型、门禁顺序、口径纪律、工作区规则）。
-2. 打开 **Living TODO 当前切片**。当前焦点是 8 zone / 8 rank 的 state 所有权问题（第 3 步 NaN）；
+2. 打开 **Living TODO 当前切片**。当前焦点是 8 zone / 8 rank 的 L4：第 3 步 NaN 已定位到单一根因
+   （HIP 多区接口路径把未交换的接收缓冲 unpack 进 host 接口 ghost，见 §4），下一步是一处修复 + 8 zone 门禁；
    1 zone / 1 rank 已通过 200 步门禁。B.5.1 LU-SGS 设备化是待你拍板的性能项。
    **主线优先级只以 Living TODO 当前切片 为准**；本文只记“怎么跑”和“已经踩过的坑”，
    两边不一致时改本文，不要改 todo 的台账。
@@ -128,31 +129,32 @@ L3 full-dev 200 步 `129048798`：residual `3.2e-20`、aero `0`，三判据全 y
 端到端 2.42× 是 1 核 / 1 DCU 口径，不可与 18.5×（8:1 无粘）混谈。
 完整数值与证据索引见 [Living TODO](../plans/oneflow-development-todo.md)。
 
-**8 zone / 8 rank（仍未解决）**：full-dev 数值 fail，三组实验锁定在
-device 梯度链。全 host `129082789` residual 0 pass；device flux on + 梯度 off `129083701`
-residual 3.4e-21 pass；双 on `129056842` residual 2.0e-6 fail。
+**8 zone / 8 rank（仍未通过；根因已定位，待修复）**：历史三分法（全 host `129082789` pass /
+device flux on + 梯度 off `129083701` pass / 双 on `129056842` fail）与 2026-11-29 六次诊断把问题
+收到 state 所有权：`b8c5748c7` 把 `NsRefreshHostStateMirror()` 移到 host 更新循环之前，aero
+`3.89e-2 → 0.0`、冻结消失，但第 3 步起 `-nan`（`129295049`）。
 
-**2026-11-29 六次集群诊断（全部 kshdnormal / 8 rank / 1 DCU，证据 `<ws>/evidence/gate/<jobid>/`）**：
-- `129290670` 强制整场梯度下载 → residual `1.416016e-04 fail`，证伪「host 梯度新鲜度是根因」，已回退；
-- `129291971` 恢复 dq 交换（`ONEFLOW_HIP_SKIP_UNUSED_INTERFACE=0`）→ `2.004349e-06 fail`，dq 跳过会恶化但非根因；
-- `129293023` 状态 trace → `state_update=0`，证实设备状态更新内核从未执行、q 冻结；
-- `129295049` **`UNsUpdate.cpp` 把 `NsRefreshHostStateMirror()` 从 host 更新循环之后移到之前** →
-  aero `3.89e-2 fail` → **`0.0 PASS`**、residual `1.4e-4` → `2.09e-10`、**冻结消失，但第 3 步起 `-nan`**；
-- `129295463` 再补梯度整场同步 → 与上项几乎相同，证伪梯度同步是 NaN 来源，已回退。
+**2026-12-28 诊断轮（HEAD `adcccbe96` + 诊断输出，数值逻辑零改动，证据 `<ws>/evidence/gate/<jobid>/`）**：
+- `133080823` 既有 trace 的固定探针 254656 在 8 zone 越界 → GCC 16 断言 SIGABRT；加守卫。
+- `133082409` step 2 更新入口 `dq` 全 NaN、q/gama/timestep 有限（残差用了错名 `rhs`，假阴性）。
+- `133084154` 正确名 `res` 后：残差（INV/VIS/SRC）、梯度、粘性、谱半径全部有限，仍只有 `dq` NaN。
+- `133084948` NaN 诞生在 **LU-SGS 上扫掠第一个 cell**（下扫掠干净），其 `rhs/impsr/邻居 dq` 全有限。
+- `133085783` 首病面的 ghost 邻居 **γ=0、visl=vist=0，部分 rank q=0** → `x1=0/0`、Roe `p/ρ=0/0`。
+- `133087153` 时序：`CALC_BOUNDARY_END`(step 1) 全好 → `LUSGS_LOWER_INIT`(step 2) **接口 ghost 段被清零**
+  （rank 5 的数量恰等于该 zone 的 `nIFaces`）。
 
-**根因（代码层已确认）**：`UseHipDeviceStateUpdate()` 对 `vismodel!=0` 返回 false，旗舰走 host LU-SGS；
-host 算出的新 q 被随后（更新循环之后）的 `NsRefreshHostStateMirror()`（device→host）覆盖抹回旧值。
-把该调用移到循环之前即修正所有权顺序，aero 立即逐位一致。
+**根因（Verified）**：`CUpdateInterface::SwapInterfaceData` 按 `HostInterfaceSkipped()` 跳过了填
+`INTERFACE_DATA` 接收 dataBook 的 host MPI 交换，但 `UploadInterfaceData`/`DownloadInterfaceData`
+的逐字段 pack/unpack 由 `ComputeSkipHostFieldPack()` 决定、对粘性算例恒 false，于是
+`DownloadInterfaceValue` 把**本轮从未被交换填充的接收缓冲 scatter 进 host 接口 ghost**
+（`inter.txt`：q/tempr/gama/visl/vist）。设备侧 `ExchangeHipInterfaceQ` 只修复设备 ghost q，
+host 的 γ/visl/vist 没有设备来源。host LU-SGS 是上扫掠第一个访问 ghost 邻居的阶段，`0/0` 从
+`nCells-1` 灌满 `dq` → `q` → 残差。1 zone 无接口不触发，所以全过。旧「stale 梯度→gamma」假设证伪。
 
-**提交状态**：`UNsUpdate.cpp` 这一处数值修复已提交为 `b8c5748c7`；`UNsInvFlux.cpp`/`UNsGrad.cpp`
-的梯度同步实验已回退、未进入提交。`ci/kunshan/` 新增 `f2-gradient-viscous-multizone-gate.sh`、
-`compare_state_trace.py`，并给门禁加了 `ONEFLOW_XB_CPU_EXTRA_ENVS`。
-
-**下一步（按证据，不叠加假设）**：定位第 3 步 NaN 的字段与单元——扩展 `ONEFLOW_TRACE_POINTS`
-打印 NaN 步的 `q`/`dq`/`gama`/`timestep`（现有 trace 被 `outerSteps <= 2` 限制，抓不到第 3 步
-失败现场），或让 `NsUpdate::CalcFlowField()` 的非物理分支报出 cell/field/value（当前只对固定
-探针 `DumpProbeInfo()` 后静默 `SolutionFix()`）；旧的 stale 梯度→gamma 假设与现码不符
-（`NsCalcGamaT` 用常量 `gama_ref`，不读 `dqdx`），以 trace 数据裁决。拿到位置后再改。
+**下一步（一处修复，然后门禁）**：把 host 接口 pack/unpack 的跳过条件与交换跳过对齐
+（`InterfaceTaskReg.cpp` 字段循环纳入 `HostInterfaceSkipped()`），host 接口 ghost 交给既有镜像链
+（q：D2H 刷新；γ：`NsCalcGamaT(F_GHOST)`；粘性：`CalcLaminarViscosity(F_GHOST)`）。先 8 步 trace
+（`TRACE_ZEROGHOST` γ0/ρ0 为 0、无 `FACENAN`），再 20/200 步三判据 + CPU 五算例。
 **residual pass 之前不得声称 8 zone 已通过、不得引用 8:1。**
 
 ## 5. 已知坑与设计约束（只加有长期价值的）
@@ -179,6 +181,21 @@ host 算出的新 q 被随后（更新循环之后）的 `NsRefreshHostStateMirr
 - **8 zone device 梯度**：见 §4 二分结论；这是当前唯一未解的数值问题。
 - **单 zone aero 与多 zone aero 判据不同**：单 zone 可逐位比；8 zone 的 aero 受分区累加顺序影响，
   纯 host 两臂也差 3.6e-2，不能当 device 回归。
+- **8 zone 的第 3 步 NaN 来自零态 host 接口 ghost，不是设备 NaN**：HIP 多区路径跳过 host 接口 MPI 交换
+  （`HostInterfaceSkipped()`），但粘性算例下 `ComputeSkipHostFieldPack()` 恒 false，`DownloadInterfaceValue`
+  仍把未交换的接收缓冲 unpack 进 host 接口 ghost（q/tempr/gama/visl/vist 全零）。host LU-SGS 上扫掠第一个
+  访问 ghost 邻居，γ=0 ⇒ `c²=0` ⇒ `x1=0/0`，ρ=0 ⇒ Roe `p/ρ=0/0`。`-nan`/`0x7ff8` 位模式只是传播表象
+  （x86 不定值 0xfff8 为 `-nan`，设备镜像回来的保持载荷），**不要按位模式推断 NaN 出生地**。
+- **普查非有限值时也要数零**：γ=0/ρ=0 的 ghost 是“有限”的，census 显示全 0 却仍能算出 NaN；
+  残差的注册名是 `res`（`FieldHome::GetResidualField()`），字面 `"rhs"` 不存在、`GetFieldPointer` 静默
+  返回 nullptr，会让“没扫到”看起来像“有限”。
+- **`ONEFLOW_TRACE_POINTS` 的默认探针 254656 是 1 zone 的 cell id**：分区网格上越界，GCC 16 的
+  libstdc++ 默认断言 `vector::operator[]` → rc=134。8 zone 必设 `ONEFLOW_TRACE_PROBE_CELL`（如 1000）。
+  本轮诊断入口：`UNsUpdate.cpp`（更新入口 census + 首病 cell，`ONEFLOW_TRACE_MAX_STEPS` 默认 16 步）、
+  `NsRhs.cpp`（`TRACE_RHS` 逐项 + `NsTraceZeroGhostCensus`）、`UNsLusgs.cpp`（四点 census + `FACENAN`
+  面行）；汇总用 `ci/kunshan/summarize-nan-trace.py`。
+- **合并后 CPU oracle 的 8 zone 残差与 11-29 相差 ~1e-10 相对量级**（master 合并带入 geometry/CMake），
+  两臂同作业比较不受影响，但不要跨合并线直接对比残差数字。
 
 ### 测量与工具链
 - **每步残差/气动力输出毁掉多卡测量**：`nResSave=nForceSave=1` 时 `DumpFile()` 每步
@@ -237,6 +254,15 @@ host 算出的新 q 被随后（更新循环之后）的 `NsRefreshHostStateMirr
   会造成重复作业。证据目录与作业名用 `<jobid>` 区分，不要手写实验名。
 - **`git archive` 不含 untracked 文件**：本轮新脚本没进快照，导致作业里跑不到；打包后要解包补入
   再重打，或先 `git add -N`（注意与 `stash create` 冲突）。上传后核对本地/远端 sha256。
+- **`wait --wait-timeout` 上限 600 s**：超过会以 "must be between 1 and 600" 被拒并平静返回 0，
+  看起来像作业结束；长作业用多轮 `wait` 循环并读 `state` 字段判终态。
+- **`jobs` 列表有滞后**：终态作业可能仍显示 active（`COMPLETED`/`NonZeroExitCode`）、刚提交的可能
+  暂缺；**状态以 `job <id>` 为准**。一个作业终态后再提交下一个，避免并发踩 `build/app`。
+- **HIP 臂一旦 NaN 会 rc=1**：`ResidualTask` 的 `NotANumber` Fatal 终止 mpirun，门禁脚本 `set -e`
+  直接退出，不写 `cross-backend.tsv`/`device-path.txt`。诊断作业要自行先把 `trace-lines.txt` 落盘
+  （`of-nantrace.slurm` 的做法），并把二进制新鲜度绑定到新 trace 字符串（如 `TRACE_UPD_POST`）。
+- **快照携带 `.git_commit`**（`git stash create` 的树 sha + HEAD），`of-sync-src.sh` 会写进 `src/REVISION`，
+  证据里就能对上未经提交的诊断树。
 
 ### 文档
 - **文档根改名连带目录级路径**：`doc/`→`docs/` 时除 markdown 链接外还要改 CI 的 `cd`、

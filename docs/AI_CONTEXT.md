@@ -28,30 +28,39 @@ Reading order for an accelerator task:
 Do not start by reading the whole repository, and do not trust a handoff note over the current
 source and tests. A plan describes intent, not proof that a feature or test exists.
 
-## Current accelerator status (2026-12-28)
+## Current accelerator status (2026-12-28, second round)
 
 - **Branch**: `dev`, kept identical to `origin/dev`; working tree clean at the last handoff commit.
   On 2026-12-28 origin/master (`d9b1a5cef`, 2026-12-24 tip) was merged into `dev` (merge commit
   `896be48b3`, 1032 files, all hexin-line CI/geometry/io work). The merge touched nothing under
   `codes/accel/`, `codes/ns/`, `codes/uns/` or `ci/kunshan/`, so the accelerator numerical
-  baseline is unchanged; the next cluster run rebuilds from the merged HEAD. The 2026-11-29
-  investigation remains the latest cluster work, committed as two slices: the state-ownership fix
-  (`b8c5748c7`) and the synced docs (`29ee00237`).
+  baseline is unchanged; the first post-merge rebuild on Kunshan passed. The latest numerical
+  change is still the 2026-11-29 state-ownership fix (`b8c5748c7`); the 2026-12-28 diagnostic
+  round that located the step-3 NaN added trace output and probe guard rails only, in one
+  delivery batch with the synced docs.
   Verify the exact HEAD with `git rev-parse --short HEAD`; do not treat a SHA written here as current.
 - **B.4.1 boundary residual**: L1–L3 pass on **1 zone / 1 rank**. L3 full-dev 200 steps
   (`129048798`) residual `3.2e-20`, aero `0`, all three device-path flags yes.
-- **8 zone / 8 rank full-dev — unsolved, now localized to state ownership, not gradient numerics**:
-  the original bisection (`129082789` full host pass / `129083701` device-flux-only pass /
-  `129056842` both-on fail) pointed at the device gradient chain, but six 2026-11-29 cluster
-  experiments falsified the gradient/mirror/dq hypotheses and found the real failure mode:
-  the HIP residual **freezes from step 3** (`state_update=0`) because the host LU-SGS update is
-  overwritten by a device→host mirror refresh that runs *after* it. Moving that refresh before
-  the update (job `129295049`) made **aero byte-identical (`3.89e-2 fail` → `0.0 PASS`)** and
-  residual `1.4e-4` → `2.09e-10`, but step 3 now turns `-nan`. A follow-up gradient-download
-  change (`129295463`) did not change the result. **Do not report an 8:1 speedup until residual
-  passes.** Full detail and every job id: Living TODO B.4.1 L4; handoff §4/§5.
-- **Performance caliber**: the 1-zone `2.42×` is 1 core vs 1 DCU and is **not comparable** with
-  the 18.5× inviscid 8:1 figure. LU-SGS is the largest HIP-side stage (~53%) and remains host code;
+- **8 zone / 8 rank full-dev — step-3 NaN localized to a single root cause on 2026-12-28 (diagnostic
+  round, no numerical change); fix not yet applied.** The 2026-11-29 experiments had reduced the
+  failure to state ownership (the host LU-SGS update was overwritten by a device→host mirror that
+  ran after it; moving it before, commit `b8c5748c7`, made aero byte-identical) but left a `-nan`
+  residual from step 3. Five OpenAPI diagnostic jobs at HEAD `adcccbe96` traced it with
+  non-finite/zero-state censuses (`evidence/gate/133082409`, `133084154`, `133084948`, `133085783`,
+  `133087153`): everything LU-SGS reads on the host is finite except its output `dq`; the first NaN is
+  written at the first cell of the **upper sweep**, on a face whose **ghost neighbour has γ = 0 and
+  visl = vist = 0** (ρ = 0 on some zones), so the Roe weights and averages form `0/0` on the host.
+  The zero ghosts appear between one step's boundary stage and the next step's LU-SGS: the HIP
+  multi-zone path skips the host interface MPI swap (`HostInterfaceSkipped()`) but, for viscous
+  cases, `ComputeSkipHostFieldPack()` still lets `DownloadInterfaceValue` scatter the never-exchanged
+  receive buffer into the host interface ghosts (`inter.txt`: q/tempr/gama/visl/vist). One zone has
+  no interface, which is why L1–L3 pass. Data and the per-step timeline are in Living TODO B.4.1 L4;
+  the earlier stale-gradient→gamma hypothesis is falsified.
+- **Merge side effects measured on the first post-merge rebuild**: the full build passes; the CPU
+  oracle's 8-zone residual differs from the 2026-11-29 run at ~1e-10 relative (geometry/CMake from
+  master). Within-job two-arm gates are unaffected; do not compare residual digits across the merge.
+- **Performance caliber**: the 1-zone `2.42×` is 1 core vs 1 DCU and is **not comparable** with the
+  18.5× inviscid 8:1 figure. LU-SGS is the largest HIP-side stage (~53%) and remains host code;
   the device-port decision is tracked as `B.5.1` in the Living TODO (old `B.4.4` was a numbering
   error — `B.4.x` means SA turbulence in the phase plan).
 - **Verification principle (hard rule)**: numerical/backend claims are validated **only on the
@@ -61,14 +70,12 @@ source and tests. A plan describes intent, not proof that a feature or test exis
   backend (verified working 2026-12-28); SSH (`kseshell`/`zzeshell`) is the interactive fallback
   but is currently unavailable — the 2026-11-27 keys expired **2026-12-27** and this machine has
   no SSH config for them. Read logs via OpenAPI `logs --path`, or reinstall keys first (handoff §1).
-- **Next action**: locate the step-3 NaN before touching code again. Extend `ONEFLOW_TRACE_POINTS`
-  (`UNsUpdate.cpp`) to print `q`/`dq`/`gama`/`timestep` at the failing step — the existing trace
-  branch is gated to `outerSteps <= 2` and cannot see the failure, which starts at step 3 — or
-  make the non-physical branch in `NsUpdate::CalcFlowField()` report cell/field/value (today it
-  dumps a fixed probe and silently applies `SolutionFix()`). The earlier stale-gradient/gamma
-  hypothesis does not match the current code (`NsCalcGamaT` uses constant `gama_ref`, not `dqdx`);
-  let the trace data decide. Then fix the single identified cause and re-run the 8-zone gate to a
-  numeric pass.
+- **Next action (one fix, then the gate)**: make the host interface pack/unpack loops in
+  `InterfaceTaskReg.cpp` obey the same skip decision as the swap (`HostInterfaceSkipped()`), so the
+  host interface ghosts are left to the existing mirror chain (q via the D2H refresh, γ via
+  `NsCalcGamaT(F_GHOST)`, viscosities via `CalcLaminarViscosity(F_GHOST)`). Re-run the 8-step trace
+  (`TRACE_ZEROGHOST` γ0/ρ0 must be 0, no `FACENAN`), then the 20/200-step three-criteria gate and the
+  CPU five-case suite. Until the residual passes, do not report the 8-zone result or an 8:1 ratio.
 
 ## R1 status (hexin)
 

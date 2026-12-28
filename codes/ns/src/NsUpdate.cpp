@@ -27,6 +27,10 @@ License
 #include "NsCom.h"
 #include "NsIdx.h"
 #include "HXMath.h"
+#include "ZoneState.h"
+#include <cmath>
+#include <cstdlib>
+#include <map>
 
 BeginNameSpace( ONEFLOW )
 
@@ -37,6 +41,22 @@ bool FailOnNonPhysicalState()
 {
     const char * value = std::getenv( "ONEFLOW_FAIL_ON_NONPHYSICAL" );
     return value != nullptr && value[ 0 ] == '1' && value[ 1 ] == '\0';
+}
+
+// ONEFLOW_TRACE_POINTS also turns on the non-finite report in CalcFlowField.
+bool TraceNonPhysicalState()
+{
+    static const bool enabled = std::getenv( "ONEFLOW_TRACE_POINTS" ) != nullptr;
+    return enabled;
+}
+
+// Bounded per zone so a diverged run cannot flood the log, and keyed by zone
+// so a rank that owns several zones does not spend the whole budget on the
+// first one.
+bool NonFiniteReportBudgetLeft()
+{
+    static std::map< int, int > reports;
+    return ++ reports[ ZoneState::zid ] <= 8;
 }
 
 }
@@ -55,10 +75,23 @@ void NsUpdate::CalcFlowField()
     Real density  = nscom.prim[ IDX::IR ];
     Real pressure = nscom.prim[ IDX::IP ];
 
+    // Diagnostic only.  The guard below compares with 0, which is false for
+    // NaN, so a non-finite state is written straight back to q and surfaces
+    // only later as a -nan residual.  Report it at the cell and step that
+    // produced it; the state is not touched here.
+    if ( TraceNonPhysicalState()
+         && ( ! std::isfinite( density ) || ! std::isfinite( pressure ) ) )
+    {
+        if ( NonFiniteReportBudgetLeft() )
+        {
+            this->DumpProbeInfo();
+        }
+    }
+
     if ( density <= 0.0 || pressure <= 0.0 )
     {
         nscom.nProbe += 1;
-        if ( nscom.nProbe < 2 )
+        if ( nscom.nProbe < 8 )
         {
             this->DumpProbeInfo();
         }

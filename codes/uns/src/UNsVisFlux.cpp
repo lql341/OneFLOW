@@ -530,7 +530,10 @@ void UNsVisFlux::AddVisFlux()
          && Iteration::outerSteps <= 2 )
     {
         static int visResCount = 0;
-        if ( visResCount < 30 && res != nullptr )
+        // The 254656 probe is a 1-zone id; skip it on a partition where every
+        // rank's residual is shorter (libstdc++ 16 asserts on the subscript).
+        if ( visResCount < 30 && res != nullptr && res->GetNEqu() > 0
+             && 254656 < static_cast< int >( ( * res )[ 0 ].size() ) )
         {
             ++visResCount;
             const int probeCell = 254656;

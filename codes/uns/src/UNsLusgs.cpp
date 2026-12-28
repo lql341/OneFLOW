@@ -35,14 +35,254 @@ License
 #include "NsCtrl.h"
 #include "NsIdx.h"
 #include "HXMath.h"
+#include "NsRhs.h"
 #include "Parallel.h"
 #include "Iteration.h"
+#include "ZoneState.h"
+#include "DataBase.h"
+#include "FieldWrap.h"
+#include "SolverDef.h"
 #include <iostream>
 #include <iomanip>
+#include <cmath>
+#include <cstdint>
 #include <cstdlib>
+#include <cstring>
+#include <map>
+#include <set>
 
 
 BeginNameSpace( ONEFLOW )
+
+namespace
+{
+
+// ---- ONEFLOW_TRACE_POINTS diagnostics of the host LU-SGS sweeps -----------
+// Off by default; read-only.  The B.4.1 L4 census (UNsUpdate.cpp) found dq
+// non-finite for every owned cell at step 2 while q, res, gradients,
+// viscosities and all spectral radii were finite, with the DCU default NaN
+// payload.  That leaves two candidates: the sweep computes the NaN from a
+// face-level input the census did not cover, or dq is overwritten after the
+// sweep.  These hooks time-stamp dq through one implicit step to decide which.
+
+bool LusgsTraceOn()
+{
+    // Env and limit are cached; the step is evaluated on every call.
+    static const int limit = []
+    {
+        if ( std::getenv( "ONEFLOW_TRACE_POINTS" ) == nullptr ) return -1;
+        const char * value = std::getenv( "ONEFLOW_TRACE_MAX_STEPS" );
+        return ( value != nullptr && value[ 0 ] != '\0' )
+            ? std::atoi( value ) : 16;
+    }();
+    return limit >= 0 && Iteration::outerSteps <= limit;
+}
+
+std::uint64_t Bits( Real value )
+{
+    std::uint64_t bits = 0;
+    std::memcpy( &bits, &value, sizeof( value ) );
+    return bits;
+}
+
+struct NonFiniteCount
+{
+    int count = 0;
+    int equation = -1;
+    int cell = -1;
+    Real value = 0.0;
+};
+
+NonFiniteCount CountNonFinite( const MRField * field )
+{
+    NonFiniteCount result;
+    if ( field == nullptr ) return result;
+    for ( int eq = 0; eq < static_cast< int >( field->GetNEqu() ); ++ eq )
+    {
+        const auto & values = ( * field )[ eq ];
+        for ( int c = 0; c < static_cast< int >( values.size() ); ++ c )
+        {
+            if ( std::isfinite( values[ c ] ) ) continue;
+            if ( result.count == 0 )
+            {
+                result.equation = eq;
+                result.cell = c;
+                result.value = values[ c ];
+            }
+            ++result.count;
+        }
+    }
+    return result;
+}
+
+void PrintCount( const char * name, const NonFiniteCount & count, int nCells )
+{
+    std::cout << " nf_" << name << "=" << count.count;
+    if ( count.count == 0 ) return;
+    std::cout << "(first eq" << count.equation << " cell " << count.cell
+              << ( count.cell >= nCells ? " ghost" : " owned" )
+              << " = " << count.value
+              << " bits=0x" << std::hex << Bits( count.value ) << std::dec
+              << ")";
+}
+
+// dq census at a fixed point of the implicit step; the gradient census rides
+// along because the sweep's viscous term reads the host gradient of the
+// neighbour cell.
+void DumpLusgsCensus( const char * tag )
+{
+    if ( ! LusgsTraceOn() ) return;
+    const int nCells = ug.nCells;
+    std::cout << std::setprecision( 17 );
+    std::cout << "TRACE_LUSGS " << tag << " step=" << Iteration::outerSteps
+              << " rank=" << Parallel::GetPid()
+              << " zid=" << ZoneState::zid;
+    PrintCount( "dq", CountNonFinite( unsf.dq ), nCells );
+    PrintCount( "res", CountNonFinite(
+        FieldHome::GetResidualField( Zone::GetUnsGrid(), NS_SOLVER ) ), nCells );
+    PrintCount( "impsr", CountNonFinite( unsf.impsr ), nCells );
+    PrintCount( "dqdx", CountNonFinite( GetFieldPointer< MRField >(
+        Zone::GetUnsGrid(), "dqdx" ) ), nCells );
+    std::cout << std::endl;
+}
+
+// Called right after a cell's dq has been written: the first cell (in sweep
+// order) whose fresh value is non-finite gets its full input row.  A row
+// here means the sweep itself produced the NaN; no row plus a non-finite
+// census after the sweep means dq was overwritten afterwards.
+void ReportWriteTimeNonFinite()
+{
+    if ( ! LusgsTraceOn() ) return;
+    bool bad = false;
+    for ( int iEqu = 0; iEqu < nslu.nEqu; ++ iEqu )
+    {
+        if ( ! std::isfinite( ( * unsf.dq )[ iEqu ][ ug.cId ] ) ) bad = true;
+    }
+    if ( ! bad ) return;
+    static std::map< int, int > reported;   // zone -> step
+    int & last = reported[ ZoneState::zid ];
+    if ( last == Iteration::outerSteps ) return;
+    last = Iteration::outerSteps;
+
+    std::cout << std::setprecision( 17 );
+    std::cout << "TRACE_LUSGS_WRITENAN step=" << Iteration::outerSteps
+              << " rank=" << Parallel::GetPid()
+              << " zid=" << ZoneState::zid
+              << " cell=" << ug.cId;
+    std::cout << " dq[";
+    for ( int iEqu = 0; iEqu < nslu.nEqu; ++ iEqu )
+        std::cout << ( iEqu ? "," : "" ) << ( * unsf.dq )[ iEqu ][ ug.cId ];
+    std::cout << "] rhs[";
+    for ( int iEqu = 0; iEqu < nslu.nEqu; ++ iEqu )
+        std::cout << ( iEqu ? "," : "" ) << nslu.rhs[ iEqu ];
+    std::cout << "] impsr=" << nslu.radius[ 0 ]
+              << " q0=" << ( * unsf.q )[ IDX::IR ][ ug.cId ]
+              << " p0=" << ( * unsf.q )[ IDX::IP ][ ug.cId ]
+              << " gama=" << ( * unsf.gama )[ 0 ][ ug.cId ];
+    // Face neighbours of this cell: the ladder the sweep climbs.
+    const int fn = static_cast< int >( ( * ug.c2f )[ ug.cId ].size() );
+    for ( int iFace = 0; iFace < fn; ++ iFace )
+    {
+        const int fId = ( * ug.c2f )[ ug.cId ][ iFace ];
+        const int lc = ( * ug.lcf )[ fId ];
+        const int rc = ( * ug.rcf )[ fId ];
+        const int nei = ( lc == ug.cId ) ? rc : lc;
+        std::cout << " nei=" << nei << ( nei >= ug.nCells ? "(ghost)[" : "[" );
+        for ( int iEqu = 0; iEqu < nslu.nEqu; ++ iEqu )
+        {
+            const Real v = ( * unsf.dq )[ iEqu ][ nei ];
+            std::cout << ( iEqu ? "," : "" ) << v;
+            if ( ! std::isfinite( v ) )
+                std::cout << "/0x" << std::hex << Bits( v ) << std::dec;
+        }
+        std::cout << "]";
+    }
+    std::cout << std::endl;
+}
+
+// Called after one face's increment has been added: the first face (per step
+// and zone) whose accumulated rhs0 turns non-finite gets its complete input
+// row -- mesh geometry at the neighbour, the neighbour's state and q, the Roe
+// face state, the split eigenvalues, both increments -- so the NaN-carrying
+// quantity is read off directly instead of inferred.  The cell-level row
+// above already shows that every host *field* is finite; only these
+// per-face/scratch/geometric quantities remain as candidates.
+void ReportFaceNonFinite()
+{
+    if ( ! LusgsTraceOn() ) return;
+    bool bad = false;
+    for ( int iEqu = 0; iEqu < nslu.nEqu; ++ iEqu )
+    {
+        if ( ! std::isfinite( nslu.rhs0[ iEqu ] ) ) bad = true;
+    }
+    if ( ! bad ) return;
+    static std::map< int, int > reported;   // zone -> step
+    int & last = reported[ ZoneState::zid ];
+    if ( last == Iteration::outerSteps ) return;
+    last = Iteration::outerSteps;
+
+    auto value = []( Real v )
+    {
+        std::cout << v;
+        if ( ! std::isfinite( v ) )
+            std::cout << "/0x" << std::hex << Bits( v ) << std::dec;
+    };
+    auto row = [&]( const char * name, const RealField & f )
+    {
+        std::cout << " " << name << "[";
+        for ( int iEqu = 0; iEqu < nslu.nEqu; ++ iEqu )
+        {
+            if ( iEqu ) std::cout << ',';
+            value( f[ iEqu ] );
+        }
+        std::cout << "]";
+    };
+
+    const int rc = ug.rc;
+    std::cout << std::setprecision( 17 );
+    std::cout << "TRACE_LUSGS_FACENAN step=" << Iteration::outerSteps
+              << " rank=" << Parallel::GetPid()
+              << " zid=" << ZoneState::zid
+              << " cell=" << ug.cId << " face=" << ug.fId
+              << " lc=" << ug.lc << " rc=" << rc
+              << ( rc >= ug.nCells ? "(ghost)" : "(owned)" )
+              << " swap=" << gcom.swapflag
+              << " visSRModel=" << nscom.visSRModel
+              << " xfn="; value( gcom.xfn );
+    std::cout << " yfn="; value( gcom.yfn );
+    std::cout << " zfn="; value( gcom.zfn );
+    std::cout << " vfn="; value( gcom.vfn );
+    std::cout << " farea="; value( gcom.farea );
+    std::cout << " xcc1="; value( gcom.xcc1 );
+    std::cout << " xcc2="; value( gcom.xcc2 );
+    std::cout << " ycc2="; value( gcom.ycc2 );
+    std::cout << " zcc2="; value( gcom.zcc2 );
+    std::cout << " cvol_rc="; value( ( * ug.cvol )[ rc ] );
+    std::cout << " lc_vol="; value( ( * ug.cvol )[ ug.lc ] );
+    std::cout << " visl_rc="; value( ( * unsf.visl )[ 0 ][ rc ] );
+    std::cout << " vist_rc="; value( ( * unsf.vist )[ 0 ][ rc ] );
+    std::cout << " gama_rc="; value( ( * unsf.gama )[ 0 ][ rc ] );
+    std::cout << " nscom_gama="; value( nscom.gama );
+    std::cout << " nslu_gama="; value( nslu.gama );
+    std::cout << " nscom_visl="; value( nscom.visl );
+    std::cout << " nscom_vist="; value( nscom.vist );
+    std::cout << " reynolds="; value( nscom.reynolds );
+    std::cout << " q1[IR]="; value( nscom.q1[ IDX::IR ] );
+    std::cout << " q2[IR]="; value( nscom.q2[ IDX::IR ] );
+    row( "primj", nslu.primj );
+    row( "dqj", nslu.dqj );
+    row( "primF", nslu.primF );
+    std::cout << " lmd=("; value( nslu.lmdOnFace1 );
+    std::cout << ','; value( nslu.lmdOnFace2 );
+    std::cout << ','; value( nslu.lmdOnFace3 );
+    std::cout << ") vissr="; value( nscom.vissr );
+    std::cout << " visrad="; value( nslu.visrad );
+    row( "dfj", nslu.dfj );
+    row( "rhs0", nslu.rhs0 );
+    std::cout << std::endl;
+}
+
+}
 
 UNsLusgs::UNsLusgs()
 {
@@ -79,6 +319,8 @@ void UNsLusgs::CalcSpectrum()
 void UNsLusgs::LowerSweep()
 {
     this->Init();
+    DumpLusgsCensus( "LOWER_INIT" );
+    NsTraceZeroGhostCensus( "LUSGS_LOWER_INIT" );
 
     for ( int cId = 0; cId < ug.nCells; ++ cId )
     {
@@ -102,6 +344,7 @@ void UNsLusgs::LowerSweep()
 
         this->Update();
     }
+    DumpLusgsCensus( "LOWER_END" );
 
     //UploadInterfaceValue( grid, dqField, "dqField",  numberOfTotalEquations );
 }
@@ -109,6 +352,7 @@ void UNsLusgs::LowerSweep()
 void UNsLusgs::UpperSweep()
 {
     this->Init();
+    DumpLusgsCensus( "UPPER_INIT" );
     //this->LusgsBoundary();
     //DownloadInterfaceValue( grid, dqField, "dqField",  numberOfTotalEquations );
     
@@ -134,6 +378,7 @@ void UNsLusgs::UpperSweep()
 
         this->Update();
     }
+    DumpLusgsCensus( "UPPER_END" );
 }
 
 void UNsLusgs::SolveLowerCell()
@@ -210,6 +455,8 @@ void UNsLusgs::Solve( int fId, int signValue )
     this->CalcViscousTerm();
 
     this->AddFluxIncrement();
+
+    ReportFaceNonFinite();
 }
 
 void UNsLusgs::SetMeshGeometry()
@@ -391,6 +638,7 @@ void UNsLusgs::Update()
             ( * unsf.dq   )[ iEqu ][ ug.cId ]  = nslu.dqi[ iEqu ];
         }
     }
+    ReportWriteTimeNonFinite();
 }
 
 EndNameSpace

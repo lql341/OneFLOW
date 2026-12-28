@@ -31,20 +31,30 @@ License
 #include "UNsCom.h"
 #include "UnsGrid.h"
 #include "NsIdx.h"
+#include "SolverDef.h"
+#include "BcRecord.h"
 #include "UNsInvFlux.h"
 #include "UNsVisFlux.h"
 #include "UNsUnsteady.h"
 #include "Ctrl.h"
 #include "FieldWrap.h"
 #include "HipProductionPolicy.h"
+#include "Parallel.h"
+#include "ZoneState.h"
 #ifdef ONEFLOW_ENABLE_HIP
 #include "HipFluxBackend.h"
 #endif
 
 #include <iostream>
 #include <iomanip>
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
 #include <cstdlib>
+#include <cstring>
+#include <map>
 #include <memory>
+#include <vector>
 
 
 BeginNameSpace( ONEFLOW )
@@ -175,6 +185,89 @@ void NsMirrorHostBoundaryState()
 #endif
 }
 
+void NsTraceZeroGhostCensus( const char * tag )
+{
+    static const int limit = []
+    {
+        if ( std::getenv( "ONEFLOW_TRACE_POINTS" ) == nullptr ) return -1;
+        const char * value = std::getenv( "ONEFLOW_TRACE_MAX_STEPS" );
+        return ( value != nullptr && value[ 0 ] != '\0' )
+            ? std::atoi( value ) : 16;
+    }();
+    if ( limit < 0 || Iteration::outerSteps > limit ) return;
+
+    UnsGrid * grid = Zone::GetUnsGrid();
+    if ( grid == nullptr ) return;
+    ug.Init();
+    unsf.Init();
+    if ( unsf.q == nullptr || unsf.gama == nullptr
+         || unsf.visl == nullptr || unsf.vist == nullptr ) return;
+    const int nCells = ug.nCells;
+    const int nTCell = ug.nTCell;
+    if ( nTCell <= nCells ) return;
+
+    // Boundary ghosts of this grid, cached for the grid lifetime: a ghost is
+    // "boundary" when it is the ghost side of a face listed in a BC region.
+    static std::map< const void *, std::vector< char > > boundaryGhost;
+    std::vector< char > & isBoundary = boundaryGhost[ grid ];
+    if ( static_cast< int >( isBoundary.size() ) != nTCell
+         && ug.bcRecord != nullptr && ug.lcf != nullptr && ug.rcf != nullptr )
+    {
+        isBoundary.assign( static_cast< std::size_t >( nTCell ), 0 );
+        const BcInfo * bcInfo = ug.bcRecord->GetBcInfo();
+        for ( std::size_t ir = 0; ir < bcInfo->bcFace.size(); ++ ir )
+        {
+            for ( int fId : bcInfo->bcFace[ ir ] )
+            {
+                if ( fId < 0 || fId >= ug.nFaces ) continue;
+                for ( int c : { ( * ug.lcf )[ fId ], ( * ug.rcf )[ fId ] } )
+                {
+                    if ( c >= nCells && c < nTCell ) isBoundary[ c ] = 1;
+                }
+            }
+        }
+    }
+
+    int gammaZero = 0, gammaZeroBoundary = 0, gammaZeroInterface = 0;
+    int gammaZeroRhoZero = 0, rhoZero = 0, viscousZero = 0;
+    int firstGammaZero = nTCell, lastGammaZero = -1;
+    int boundaryGhosts = 0;
+    for ( int c = nCells; c < nTCell; ++ c )
+    {
+        boundaryGhosts += isBoundary[ c ];
+        const bool g0 = ( * unsf.gama )[ 0 ][ c ] == 0.0;
+        const bool r0 = ( * unsf.q )[ IDX::IR ][ c ] == 0.0;
+        const bool v0 = ( * unsf.visl )[ 0 ][ c ] == 0.0
+            && ( * unsf.vist )[ 0 ][ c ] == 0.0;
+        rhoZero += r0;
+        viscousZero += v0;
+        if ( ! g0 ) continue;
+        ++ gammaZero;
+        gammaZeroBoundary += isBoundary[ c ];
+        gammaZeroInterface += ! isBoundary[ c ];
+        gammaZeroRhoZero += r0;
+        firstGammaZero = std::min( firstGammaZero, c );
+        lastGammaZero = std::max( lastGammaZero, c );
+    }
+    int mirrorStale = 0;
+#ifdef ONEFLOW_ENABLE_HIP
+    mirrorStale = HipFluxBackend::Shared().HostMirrorStale( grid ) ? 1 : 0;
+#endif
+    std::cout << "TRACE_ZEROGHOST " << tag << " step=" << Iteration::outerSteps
+              << " rank=" << Parallel::GetPid()
+              << " zid=" << ZoneState::zid
+              << " nGhost=" << ( nTCell - nCells )
+              << " bcGhost=" << boundaryGhosts
+              << " gama0=" << gammaZero
+              << "(bc " << gammaZeroBoundary << " if " << gammaZeroInterface
+              << " rho0 " << gammaZeroRhoZero
+              << " ids " << firstGammaZero << "-" << lastGammaZero << ")"
+              << " rho0=" << rhoZero
+              << " vis0=" << viscousZero
+              << " mirrorStale=" << mirrorStale
+              << std::endl;
+}
+
 void NsCalcRHS()
 {
     // Optional per-term residual trace (off by default): pinpoints which
@@ -187,14 +280,61 @@ void NsCalcRHS()
         static int rhsPrintCount = 0;
         if ( rhsPrintCount >= 30 ) return;
         ++rhsPrintCount;
-        MRField * rhsF = GetFieldPointer< MRField >( Zone::GetUnsGrid(), "rhs" );
-        if ( rhsF == nullptr ) return;
+        // The registered residual name is the solver's residualName ("res"
+        // for NS).  A literal "rhs" never resolved, so the earlier form of
+        // this trace was mute; the solver accessor is the stable handle.
+        MRField * resF = FieldHome::GetResidualField( Zone::GetUnsGrid(), NS_SOLVER );
+        if ( resF == nullptr ) return;
         std::cout << std::setprecision( 17 );
-        const int probeCell = 254656;
         std::cout << "TRACE_RHS " << tag << " step=" << Iteration::outerSteps
-                  << " cId=" << probeCell;
-        for ( int eq = 0; eq < 5 && eq < rhsF->GetNEqu(); ++eq )
-            std::cout << " r" << eq << "=" << (*rhsF)[eq][probeCell];
+                  << " rank=" << Parallel::GetPid()
+                  << " zid=" << ZoneState::zid;
+        // Non-finite census after this term: attributes a NaN residual to the
+        // inviscid download, the host viscous flux or the source term without
+        // depending on where the probe cell is.
+        int nonFinite = 0;
+        int firstEquation = -1;
+        int firstCell = -1;
+        Real firstValue = 0.0;
+        for ( int eq = 0; eq < static_cast< int >( resF->GetNEqu() ); ++eq )
+        {
+            const auto & values = ( * resF )[ eq ];
+            for ( int c = 0; c < static_cast< int >( values.size() ); ++c )
+            {
+                if ( std::isfinite( values[ c ] ) ) continue;
+                if ( nonFinite == 0 )
+                {
+                    firstEquation = eq;
+                    firstCell = c;
+                    firstValue = values[ c ];
+                }
+                ++nonFinite;
+            }
+        }
+        std::cout << " nf_res=" << nonFinite;
+        if ( nonFinite > 0 )
+        {
+            std::uint64_t bits = 0;
+            std::memcpy( &bits, &firstValue, sizeof( firstValue ) );
+            std::cout << "(first eq" << firstEquation << " cell " << firstCell
+                      << ( firstCell >= ug.nCells ? " ghost" : " owned" )
+                      << " = " << firstValue
+                      << " bits=0x" << std::hex << bits << std::dec << ")";
+        }
+        // Probe row, only when the probe is inside this rank's field; the
+        // default 254656 is a 1-zone id and a partition's field is shorter
+        // (libstdc++ 16 asserts on the out-of-range subscript).
+        const char * configured = std::getenv( "ONEFLOW_TRACE_PROBE_CELL" );
+        const int probeCell = ( configured != nullptr && configured[ 0 ] != '\0' )
+            ? std::atoi( configured ) : 254656;
+        if ( resF->GetNEqu() > 0
+             && probeCell >= 0
+             && probeCell < static_cast< int >( ( * resF )[ 0 ].size() ) )
+        {
+            std::cout << " probe=" << probeCell;
+            for ( int eq = 0; eq < 5 && eq < static_cast< int >( resF->GetNEqu() ); ++eq )
+                std::cout << " r" << eq << "=" << (*resF)[eq][probeCell];
+        }
         std::cout << std::endl;
     };
     {

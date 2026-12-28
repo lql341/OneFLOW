@@ -37,15 +37,22 @@ License
 #include "Ctrl.h"
 #include "NsRhs.h"
 #include "Parallel.h"
+#include "DataBase.h"
+#include "FieldWrap.h"
+#include "UnsGrid.h"
 #ifdef ONEFLOW_ENABLE_HIP
 #include "HipFluxBackend.h"
 #endif
+#include <algorithm>
+#include <cmath>
 #include <cstdlib>
 #include <cstdint>
+#include <cstring>
 #include <fstream>
 #include <iostream>
 #include <iomanip>
 #include <stdexcept>
+#include <string>
 
 
 BeginNameSpace( ONEFLOW )
@@ -138,6 +145,254 @@ void AppendStateStageTrace(
     {
         throw std::runtime_error( "failed while writing UNs state trace" );
     }
+}
+
+// ---- ONEFLOW_TRACE_POINTS diagnostics of the host state update -----------
+// Off by default.  Everything below only reads; the state update never
+// depends on it.  The former branch was gated to `outerSteps <= 2` with a
+// fixed probe cell and a total of 8 lines, so it could not see the 8-zone
+// flagship, whose residual turns -nan from step 3.  The gate now follows the
+// step, and every line carries rank and zone so the 8-rank interleaved log
+// stays attributable.
+
+int TraceStepLimit()
+{
+    static const int limit = []
+    {
+        const char * value = std::getenv( "ONEFLOW_TRACE_MAX_STEPS" );
+        return ( value != nullptr && value[ 0 ] != '\0' )
+            ? std::atoi( value ) : 16;
+    }();
+    return limit;
+}
+
+// Default is the 1-zone probe cell.  With a partition every rank's extent is
+// far smaller, so callers set ONEFLOW_TRACE_PROBE_CELL; the reader below also
+// refuses to index past a field rather than reading unowned memory.
+int TraceProbeCell()
+{
+    static const int cell = []
+    {
+        const char * value = std::getenv( "ONEFLOW_TRACE_PROBE_CELL" );
+        return ( value != nullptr && value[ 0 ] != '\0' )
+            ? std::atoi( value ) : 254656;
+    }();
+    return cell;
+}
+
+// Raw bit pattern of a non-finite value.  The x86 host produces the default
+// QNaN with the sign bit set (printed as -nan) while the DCU default NaN has
+// a different pattern, so the bits tell where the NaN was born once a value
+// has propagated through a few arithmetic operations.
+std::uint64_t ValueBits( Real value )
+{
+    std::uint64_t bits = 0;
+    std::memcpy( &bits, &value, sizeof( value ) );
+    return bits;
+}
+
+struct NonFiniteScan
+{
+    int count = 0;
+    int equation = -1;
+    int cell = -1;
+    Real value = 0.0;
+};
+
+NonFiniteScan ScanNonFinite( const MRField * field )
+{
+    NonFiniteScan scan;
+    if ( field == nullptr ) return scan;
+    const int nEquations = static_cast< int >( field->GetNEqu() );
+    for ( int equation = 0; equation < nEquations; ++ equation )
+    {
+        const auto & values = ( * field )[ equation ];
+        const int n = static_cast< int >( values.size() );
+        for ( int cell = 0; cell < n; ++ cell )
+        {
+            if ( std::isfinite( values[ cell ] ) ) continue;
+            if ( scan.count == 0 )
+            {
+                scan.equation = equation;
+                scan.cell = cell;
+                scan.value = values[ cell ];
+            }
+            ++ scan.count;
+        }
+    }
+    return scan;
+}
+
+int FieldExtent( const MRField * field )
+{
+    if ( field == nullptr || field->GetNEqu() == 0 ) return 0;
+    return static_cast< int >( ( * field )[ 0 ].size() );
+}
+
+// One cell row of a field as " name[v0,v1,...]", with the bit pattern appended
+// to a non-finite value.  Each equation extent is checked before the
+// subscript: libstdc++ 16 asserts on an out-of-range operator[].
+void PrintCellRow(
+    const char * name, const MRField * field, int maxEquations, int cell )
+{
+    if ( field == nullptr || cell < 0 ) return;
+    const int nEquations = std::min(
+        maxEquations, static_cast< int >( field->GetNEqu() ) );
+    int printed = 0;
+    for ( int equation = 0; equation < nEquations; ++ equation )
+    {
+        const auto & values = ( * field )[ equation ];
+        if ( cell >= static_cast< int >( values.size() ) ) break;
+        if ( printed == 0 ) std::cout << " " << name << "[";
+        else std::cout << ",";
+        const Real value = values[ cell ];
+        std::cout << value;
+        if ( ! std::isfinite( value ) )
+            std::cout << "/0x" << std::hex << ValueBits( value ) << std::dec;
+        ++ printed;
+    }
+    if ( printed > 0 ) std::cout << "]";
+}
+
+void PrintNonFiniteScan(
+    const char * name, const MRField * field, int nCells )
+{
+    // An absent field prints as "?" so it is never mistaken for a finite one.
+    if ( field == nullptr )
+    {
+        std::cout << " nf_" << name << "=?";
+        return;
+    }
+    const NonFiniteScan scan = ScanNonFinite( field );
+    std::cout << " nf_" << name << "=" << scan.count;
+    if ( scan.count == 0 ) return;
+    std::cout << "(first eq" << scan.equation << " cell " << scan.cell
+              << ( scan.cell >= nCells ? " ghost" : " owned" )
+              << " = " << scan.value
+              << " bits=0x" << std::hex << ValueBits( scan.value ) << std::dec
+              << ")";
+}
+
+// Field by registered name on the active grid (system/ns/alloc, system/turb/alloc).
+MRField * TraceField( const char * name )
+{
+    return GetFieldPointer< MRField >( Zone::GetUnsGrid(), name );
+}
+
+// The host residual the LU-SGS sweep reads.  Its registered name is the
+// solver's residualName ("res" for NS); a literal "rhs" never resolves.
+MRField * TraceResidualField()
+{
+    return FieldHome::GetResidualField( Zone::GetUnsGrid(), NS_SOLVER );
+}
+
+// Every field the host LU-SGS -> update chain reads, in the order the chain
+// consumes them: state, increment, residual, the gradients the host viscous
+// flux and the viscous spectral radius read, the viscosities, the spectral
+// radii, and the SA state coupled through vist.  The census is what separates
+// "NaN arrived with dq" from "NaN appeared in q during the device round trip"
+// and from "NaN was created by q0 + dq inside the loop" (the post-loop line).
+void DumpNonFiniteCensus()
+{
+    const int nCells = ug.nCells;
+    PrintNonFiniteScan( "q", unsf.q, nCells );
+    PrintNonFiniteScan( "dq", unsf.dq, nCells );
+    PrintNonFiniteScan( "res", TraceResidualField(), nCells );
+    PrintNonFiniteScan( "dqdx", TraceField( "dqdx" ), nCells );
+    PrintNonFiniteScan( "dqdy", TraceField( "dqdy" ), nCells );
+    PrintNonFiniteScan( "dqdz", TraceField( "dqdz" ), nCells );
+    PrintNonFiniteScan( "gama", unsf.gama, nCells );
+    PrintNonFiniteScan( "timestep", unsf.timestep, nCells );
+    PrintNonFiniteScan( "invsr", TraceField( "invsr" ), nCells );
+    PrintNonFiniteScan( "vissr", TraceField( "vissr" ), nCells );
+    PrintNonFiniteScan( "impsr", TraceField( "impsr" ), nCells );
+    PrintNonFiniteScan( "visl", TraceField( "visl" ), nCells );
+    PrintNonFiniteScan( "vist", TraceField( "vist" ), nCells );
+    PrintNonFiniteScan( "tempr", TraceField( "tempr" ), nCells );
+    PrintNonFiniteScan( "bc_q", TraceField( "bc_q" ), nCells );
+    PrintNonFiniteScan( "bcdqdx", TraceField( "bcdqdx" ), nCells );
+    PrintNonFiniteScan( "turbq", TraceField( "turbq" ), nCells );
+    PrintNonFiniteScan( "turbdq", TraceField( "turbdq" ), nCells );
+    PrintNonFiniteScan( "turbres", TraceField( "turbres" ), nCells );
+    PrintNonFiniteScan( "turbdqdx", TraceField( "turbdqdx" ), nCells );
+    PrintNonFiniteScan( "turbimpsr", TraceField( "turbimpsr" ), nCells );
+}
+
+// One trace line: header, optional probe row, then the non-finite census of
+// every field the host update chain reads.
+void DumpUpdateTraceLine( const char * tag, bool withProbe )
+{
+    const int nCells = ug.nCells;
+    std::cout << std::setprecision( 17 );
+    std::cout << tag << " step=" << Iteration::outerSteps
+              << " inner=" << Iteration::innerSteps
+              << " rank=" << Parallel::GetPid()
+              << " zid=" << ZoneState::zid
+              << " nCells=" << nCells
+              << " nTCell=" << ug.nTCell
+              << " lhscoef=" << ctrl.lhscoef;
+
+    if ( withProbe )
+    {
+        const int probeCell = TraceProbeCell();
+        if ( probeCell >= 0 )
+        {
+            std::cout << " probe=" << probeCell;
+            PrintCellRow( "q", unsf.q, 5, probeCell );
+            PrintCellRow( "dq", unsf.dq, 5, probeCell );
+            PrintCellRow( "res", TraceResidualField(), 5, probeCell );
+            PrintCellRow( "gama", unsf.gama, 1, probeCell );
+            PrintCellRow( "timestep", unsf.timestep, 1, probeCell );
+        }
+    }
+
+    DumpNonFiniteCensus();
+    std::cout << std::endl;
+}
+
+// Full row of the first non-finite cell, q preferred over dq, across the
+// fields the chain reads.  The probe cell is arbitrary and will not be the
+// sick one, so this is the row that gives the onset a location; the census
+// line above already says which field.
+void DumpFirstSickCell( const char * tag )
+{
+    const NonFiniteScan qScan = ScanNonFinite( unsf.q );
+    const NonFiniteScan dqScan = ScanNonFinite( unsf.dq );
+    const bool useQ = qScan.count > 0;
+    if ( ! useQ && dqScan.count == 0 ) return;
+    const int cell = useQ ? qScan.cell : dqScan.cell;
+    const int nCells = ug.nCells;
+
+    std::cout << std::setprecision( 17 );
+    std::cout << tag << " step=" << Iteration::outerSteps
+              << " rank=" << Parallel::GetPid()
+              << " zid=" << ZoneState::zid
+              << " cell=" << cell
+              << ( cell >= nCells ? " ghost" : " owned" );
+    PrintCellRow( "q", unsf.q, 5, cell );
+    PrintCellRow( "dq", unsf.dq, 5, cell );
+    PrintCellRow( "res", TraceResidualField(), 5, cell );
+    PrintCellRow( "dqdx", TraceField( "dqdx" ), 5, cell );
+    PrintCellRow( "dqdy", TraceField( "dqdy" ), 5, cell );
+    PrintCellRow( "dqdz", TraceField( "dqdz" ), 5, cell );
+    PrintCellRow( "gama", unsf.gama, 1, cell );
+    PrintCellRow( "timestep", unsf.timestep, 1, cell );
+    PrintCellRow( "invsr", TraceField( "invsr" ), 1, cell );
+    PrintCellRow( "vissr", TraceField( "vissr" ), 1, cell );
+    PrintCellRow( "impsr", TraceField( "impsr" ), 1, cell );
+    PrintCellRow( "visl", TraceField( "visl" ), 1, cell );
+    PrintCellRow( "vist", TraceField( "vist" ), 1, cell );
+    PrintCellRow( "tempr", TraceField( "tempr" ), 1, cell );
+    PrintCellRow( "turbq", TraceField( "turbq" ), 1, cell );
+    PrintCellRow( "turbdq", TraceField( "turbdq" ), 1, cell );
+    PrintCellRow( "turbres", TraceField( "turbres" ), 1, cell );
+    std::cout << std::endl;
+}
+
+bool UpdateTraceRequested()
+{
+    return std::getenv( "ONEFLOW_TRACE_POINTS" ) != nullptr
+        && Iteration::outerSteps <= TraceStepLimit();
 }
 
 }
@@ -278,28 +533,17 @@ void UNsUpdate::UpdateFlowField( int solverType )
         NsRefreshHostStateMirror();
 #endif
 
-    // Optional CPU-vs-HIP numerical trace at the host state-update entry (off by default).
-    if ( std::getenv( "ONEFLOW_TRACE_POINTS" ) != nullptr
-         && Iteration::outerSteps <= 2 )
+    // Optional CPU-vs-HIP numerical trace at the host state-update entry (off
+    // by default).  It now follows the step up to ONEFLOW_TRACE_MAX_STEPS
+    // instead of stopping at step 2, so the onset step is covered.  The
+    // pre-loop line reads q right after the mirror refresh and dq as LU-SGS
+    // left it; the per-field non-finite census is on the line.
+    const bool updateTrace = UpdateTraceRequested();
+    if ( updateTrace )
     {
-        static int updPrintCount = 0;
-        if ( updPrintCount < 8 )
-        {
-            ++updPrintCount;
-            const int probeCell = 254656;
-            std::cout << std::setprecision( 17 );
-            std::cout << "TRACE_UPD step=" << Iteration::outerSteps
-                      << " inner=" << Iteration::innerSteps
-                      << " solverType=" << solverType
-                      << " lhscoef=" << ctrl.lhscoef;
-            if ( unsf.q != nullptr )
-                for ( int eq = 0; eq < 5 && eq < unsf.q->GetNEqu(); ++eq )
-                    std::cout << " q" << eq << "=" << (*unsf.q)[eq][probeCell];
-            if ( unsf.dq != nullptr )
-                for ( int eq = 0; eq < 5 && eq < unsf.dq->GetNEqu(); ++eq )
-                    std::cout << " dq" << eq << "=" << (*unsf.dq)[eq][probeCell];
-            std::cout << std::endl;
-        }
+        DumpUpdateTraceLine( "TRACE_UPD", true );
+        DumpFirstSickCell( "TRACE_UPD_SICK" );
+        NsTraceZeroGhostCensus( "UPDATE_PRE" );
     }
 
     for ( int cId = 0; cId < ug.nCells; ++ cId )
@@ -311,6 +555,17 @@ void UNsUpdate::UpdateFlowField( int solverType )
         this->CalcFlowField();
 
         this->UpdateFlowFieldValue();
+    }
+
+    // Post-loop twin of the trace above: q now holds q0 + dq.  A non-finite
+    // here on top of a finite dq above means the update arithmetic itself
+    // produced it; a clean q here followed by NaN at the next TRACE_UPD points
+    // at the device round trip in between.
+    if ( updateTrace )
+    {
+        DumpUpdateTraceLine( "TRACE_UPD_POST", false );
+        DumpFirstSickCell( "TRACE_UPD_POST_SICK" );
+        NsTraceZeroGhostCensus( "UPDATE_POST" );
     }
 
     // The host update rewrote owned cells of the host q mirror.  Publish that
@@ -377,20 +632,52 @@ void UNsUpdate::PrepareData()
 
 void UNsUpdate::DumpProbeInfo()
 {
+    const Real density  = nscom.prim[ IDX::IR ];
+    const Real pressure = nscom.prim[ IDX::IP ];
+
+    // Name the offending field(s).  The caller's `<= 0` guard is blind to NaN
+    // (every comparison with NaN is false), so a non-finite state is reported
+    // only from the trace path; say which field it is and of which kind.
+    std::string bad;
+    auto note = [&]( const char * field, Real value )
+    {
+        const bool nonFinite = ! std::isfinite( value );
+        if ( ! nonFinite && ! ( value <= 0.0 ) ) return;
+        if ( ! bad.empty() ) bad += ',';
+        bad += field;
+        bad += nonFinite ? ":nonfinite" : ":nonpositive";
+    };
+    note( "density", density );
+    note( "pressure", pressure );
+
     std::cout << std::setprecision( 17 );
     std::cout << "Warning : non-physical state"
               << " step = " << Iteration::outerSteps
+              << ", inner = " << Iteration::innerSteps
+              << ", rank = " << Parallel::GetPid()
               << ", zid = " << ZoneState::zid
               << ", cid = " << ug.cId
-              << ", density = " << nscom.prim[ IDX::IR ]
-              << ", pressure = " << nscom.prim[ IDX::IP ]
-              << ", density0 = " << nscom.prim0[ IDX::IR ]
-              << ", pressure0 = " << nscom.prim0[ IDX::IP ]
-              << ", dq_density = " << nscom.dq[ IDX::IR ]
-              << ", dq_pressure = " << nscom.dq[ IDX::IP ]
+              << ", bad = " << ( bad.empty() ? "none" : bad )
+              << ", density = " << density
+              << ", pressure = " << pressure
+              << ", density_bits = 0x" << std::hex << ValueBits( density ) << std::dec
+              << ", pressure_bits = 0x" << std::hex << ValueBits( pressure ) << std::dec;
+    for ( int iEqu = 0; iEqu < nscom.nTEqu; ++ iEqu )
+    {
+        std::cout << ", prim0[" << iEqu << "] = " << nscom.prim0[ iEqu ];
+    }
+    for ( int iEqu = 0; iEqu < nscom.nTEqu; ++ iEqu )
+    {
+        std::cout << ", dq[" << iEqu << "] = " << nscom.dq[ iEqu ];
+    }
+    std::cout << ", gama = " << nscom.gama
               << ", timestep = " << nscom.timestep
-              << ", dt = " << nscom.dt
-              << std::endl;
+              << ", dt = " << nscom.dt;
+    if ( unsf.timestep != nullptr && ug.cId < FieldExtent( unsf.timestep ) )
+    {
+        std::cout << ", timestep_field = " << ( * unsf.timestep )[ 0 ][ ug.cId ];
+    }
+    std::cout << std::endl;
 }
 
 void UNsUpdate::SolutionFix()

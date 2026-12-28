@@ -324,12 +324,17 @@ void UNsInvFlux::CalcInvFace()
                       << " hipGrad=" << ( UseHipGradient() ? 1 : 0 )
                       << " hipRecon=" << ( UseHipDeviceReconstruction() ? 1 : 0 )
                       << " hipBatch=" << ( UseHipBatchAdapter() ? 1 : 0 );
-            if ( qF != nullptr )
+            // 254656 is a 1-zone cell id.  On a partition every rank's field
+            // is shorter, and libstdc++ 16 asserts on the out-of-range
+            // subscript, so read the probe only when it is inside the field.
+            if ( qF != nullptr && qF->GetNEqu() > 0
+                 && probeCell < static_cast< int >( ( * qF )[ 0 ].size() ) )
             {
                 for ( int eq = 0; eq < 5 && eq < qF->GetNEqu(); ++eq )
                     std::cout << " q" << eq << "=" << (*qF)[eq][probeCell];
             }
-            if ( dqF != nullptr )
+            if ( dqF != nullptr && dqF->GetNEqu() > 0
+                 && probeCell < static_cast< int >( ( * dqF )[ 0 ].size() ) )
             {
                 for ( int eq = 0; eq < 5 && eq < dqF->GetNEqu(); ++eq )
                     std::cout << " dq" << eq << "=" << (*dqF)[eq][probeCell];
@@ -711,7 +716,9 @@ void UNsInvFlux::CalcFlux()
         {
             ++invResCount;
             MRField * resF = FieldHome::GetResidualField( Zone::GetUnsGrid(), NS_SOLVER );
-            if ( resF != nullptr )
+            // Skip a probe outside this rank's field (1-zone id on a partition).
+            if ( resF != nullptr && resF->GetNEqu() > 0
+                 && 254656 < static_cast< int >( ( * resF )[ 0 ].size() ) )
             {
                 const int probeCell = 254656;
                 std::cout << std::setprecision( 17 );
