@@ -28,11 +28,15 @@ Reading order for an accelerator task:
 Do not start by reading the whole repository, and do not trust a handoff note over the current
 source and tests. A plan describes intent, not proof that a feature or test exists.
 
-## Current accelerator status (2026-11-29)
+## Current accelerator status (2026-12-28)
 
 - **Branch**: `dev`, kept identical to `origin/dev`; working tree clean at the last handoff commit.
-  Local/origin/upstream `master` all at `701234a71`, merged into `dev`. The 2026-11-29 investigation
-  is committed as two slices: the state-ownership fix (`b8c5748c7`) and the synced docs (`29ee00237`).
+  On 2026-12-28 origin/master (`d9b1a5cef`, 2026-12-24 tip) was merged into `dev` (merge commit
+  `896be48b3`, 1032 files, all hexin-line CI/geometry/io work). The merge touched nothing under
+  `codes/accel/`, `codes/ns/`, `codes/uns/` or `ci/kunshan/`, so the accelerator numerical
+  baseline is unchanged; the next cluster run rebuilds from the merged HEAD. The 2026-11-29
+  investigation remains the latest cluster work, committed as two slices: the state-ownership fix
+  (`b8c5748c7`) and the synced docs (`29ee00237`).
   Verify the exact HEAD with `git rev-parse --short HEAD`; do not treat a SHA written here as current.
 - **B.4.1 boundary residual**: L1–L3 pass on **1 zone / 1 rank**. L3 full-dev 200 steps
   (`129048798`) residual `3.2e-20`, aero `0`, all three device-path flags yes.
@@ -54,11 +58,17 @@ source and tests. A plan describes intent, not proof that a feature or test exis
   Kunshan DCU cluster** via the `scnet-hpc` skill, never by local CPU builds. The local checkout
   is CPU-only (`ONEFLOW_ENABLE_HIP=OFF`, no MPI headers, CGNS build broken); local tests are
   useful for policy/contract checks but are not gate evidence. OpenAPI is the default submit
-  backend, SSH (`kseshell`/`zzeshell`) the fallback; keys installed 2026-11-27 expire **2026-12-27**.
+  backend (verified working 2026-12-28); SSH (`kseshell`/`zzeshell`) is the interactive fallback
+  but is currently unavailable — the 2026-11-27 keys expired **2026-12-27** and this machine has
+  no SSH config for them. Read logs via OpenAPI `logs --path`, or reinstall keys first (handoff §1).
 - **Next action**: locate the step-3 NaN before touching code again. Extend `ONEFLOW_TRACE_POINTS`
-  (`UNsUpdate.cpp`) to print `q`/`dq`/`gama`/`timestep` at the failing step, or make the
-  non-physical branch in `NsUpdate::CalcFlowField()` report cell/field/value. Then fix the single
-  identified cause and re-run the 8-zone 20-step gate to a numeric pass.
+  (`UNsUpdate.cpp`) to print `q`/`dq`/`gama`/`timestep` at the failing step — the existing trace
+  branch is gated to `outerSteps <= 2` and cannot see the failure, which starts at step 3 — or
+  make the non-physical branch in `NsUpdate::CalcFlowField()` report cell/field/value (today it
+  dumps a fixed probe and silently applies `SolutionFix()`). The earlier stale-gradient/gamma
+  hypothesis does not match the current code (`NsCalcGamaT` uses constant `gama_ref`, not `dqdx`);
+  let the trace data decide. Then fix the single identified cause and re-run the 8-zone gate to a
+  numeric pass.
 
 ## R1 status (hexin)
 
@@ -76,8 +86,9 @@ longer tracks its per-slice state — consult that roadmap and the exact-commit 
 
 ## Fixed cluster facts (see handoff §1–§3 for the full tables)
 
-- Access: `scnet-hpc` skill; OpenAPI is the default submit backend, SSH (`kseshell`, `zzeshell`)
-  is the fallback when OpenAPI is unavailable. SSH keys installed 2026-11-27 expire **2026-12-27**.
+- Access: `scnet-hpc` skill; OpenAPI is the default submit backend (verified 2026-12-28), SSH
+  (`kseshell`, `zzeshell`) the interactive fallback. The 2026-11-27 SSH keys expired
+  **2026-12-27** and are not installed in the current environment; reinstall before using SSH.
 - Workspace: `$HOME/oneflow/` with fixed `src/ build/app/ fixtures/ evidence/ snapshots/ scripts/ logs/`.
 - Source transfer: `git archive` → upload to `snapshots/` → job unpacks to `src/OneFLOW`.
 - Gates: the Kunshan scripts in `ci/kunshan/`; run the CPU five-case suite and the HIP contract

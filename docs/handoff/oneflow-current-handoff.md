@@ -1,6 +1,6 @@
 # OneFLOW 交接（living）
 
-> 2026-11-29 核对。工作分支 `dev`，当前接手项为 B.4.1 的多区（8 zone / 8 rank）state 所有权
+> 2026-12-28 核对。工作分支 `dev`，当前接手项为 B.4.1 的多区（8 zone / 8 rank）state 所有权
 > 问题（q 回刷修复后 aero 已逐位一致，剩第 3 步 NaN）；B.5.1 LU-SGS 是待决策的性能项。
 > 历史测量和旧章节从 Living TODO 的证据索引进入。
 
@@ -20,9 +20,10 @@
    1 zone / 1 rank 已通过 200 步门禁。B.5.1 LU-SGS 设备化是待你拍板的性能项。
    **主线优先级只以 Living TODO 当前切片 为准**；本文只记“怎么跑”和“已经踩过的坑”，
    两边不一致时改本文，不要改 todo 的台账。
-3. 要动集群先读 §1（固定路径）与 runbook：**OpenAPI 仍是结构化提交的默认后端**；
-   SSH 密钥 2026-11-27 更换，**2026-12-27 到期**，可用于交互诊断、编译和传输。远端改动仍按固定
-   工作区与可复现作业脚本执行，不要手搓 ssh/scp 循环。
+3. 要动集群先读 §1（固定路径）与 runbook：**OpenAPI 仍是结构化提交的默认后端**（2026-12-28
+   实测可用）；2026-11-27 那对 SSH 密钥已于 **2026-12-27 到期**，且当前环境 `~/.ssh/config`
+   无 `kseshell`/`zzeshell` 条目——重装密钥前不要依赖 SSH，日志先走 OpenAPI `logs --path`。
+   远端改动仍按固定工作区与可复现作业脚本执行，不要手搓 ssh/scp 循环。
 4. 收尾：勾选 todo、证据落 `evidence/<gate>/<jobid>/`、更新本文 §4 与 §5；
    环境或路径变化同步 runbook 与 本文 §1。
 
@@ -42,11 +43,12 @@
 | 日志 | `$HOME/oneflow/logs/` | 作业 stdout/stderr | 保留 14 天 |
 | 弃用 | `$HOME/oneflow/_attic/<date>/` | 待删物 | 观察一轮后清（`cleanup.sh`，7 天） |
 
-**集群接入现状（2026-11-27 更新）**：昆山（`kseshell`）与华中一区（`zzeshell`）的密钥已换成
-2026-11-27 那一对并在本机安装，`ssh kseshell` / `ssh zzeshell` 以 `luql` 登录；
-`scnet.py --backend ssh --cluster <c> doctor` 全项通过。**二者到期 2026-12-27**，备份在
-`~/.ssh/backup-20261127/`（旧备份 `backup-20261127` 里是过期那一对）。同批更换中
-`wuzhshell` / `xianshell` 的公钥被服务器拒绝，已改走密码/agent，不影响昆山流程。
+**集群接入现状（2026-12-28 实测）**：OpenAPI（`--region 11250`）可用、队列空。2026-11-27 那对
+昆山（`kseshell`）/华中一区（`zzeshell`）SSH 密钥已于 **2026-12-27 到期**，且当前环境
+`~/.ssh/config` 无这两个条目、无对应私钥（2026-11-27 的 `~/.ssh/backup-20261127/` 备份属于
+当时会话的环境，本机已不存在）。SSH 交互诊断不可用：日志先走 OpenAPI `logs --path`；恢复 SSH
+需重新换 KEY 并按 §5 的指纹流程验证。同批更换中 `wuzhshell` / `xianshell` 的公钥被服务器
+拒绝，已改走密码/agent，不影响昆山流程。
 
 当前约束（区分后端）：
 
@@ -112,8 +114,10 @@ normal/strict → 50 步稳定性；性能改动再加 paired。任何一步失�
 
 ## 4. 当前任务指针（每次会话就地更新）
 
-**2026-11-29 核对**。`dev` 与 `origin/dev` 同步，收口时工作树干净；local/origin/upstream
-`master` 三端均为 `701234a71` 并已并入 `dev`。本轮两个提交：`b8c5748c7`（`UNsUpdate.cpp`
+**2026-12-28 核对**。`dev` 与 `origin/dev` 同步，工作树干净。2026-12-28 已把 origin/master
+（`d9b1a5cef`，2026-12-24 tip）合并入 `dev`（合并提交 `896be48b3`；1032 文件均为 hexin 线
+CI/geometry/io 改动，`codes/accel|ns|uns` 与 `ci/kunshan` 零改动，数值基线不变）。最近一轮
+集群工作仍是 2026-11-29 的两个提交：`b8c5748c7`（`UNsUpdate.cpp`
 q 回刷顺序修复 + `ci/kunshan/` 工具与门禁参数）、`29ee00237`（文档同步）。
 **当前 SHA 以 `git rev-parse --short HEAD` 为准**，本页记录的提交号是历史定位点，不是实时状态。
 基线 `824c352cf` 只改文档；`7b97d2b52` 是上一轮最后一个代码提交
@@ -145,8 +149,11 @@ host 算出的新 q 被随后（更新循环之后）的 `NsRefreshHostStateMirr
 `compare_state_trace.py`，并给门禁加了 `ONEFLOW_XB_CPU_EXTRA_ENVS`。
 
 **下一步（按证据，不叠加假设）**：定位第 3 步 NaN 的字段与单元——扩展 `ONEFLOW_TRACE_POINTS`
-打印 NaN 步的 `q`/`dq`/`gama`/`timestep`，或让 `NsUpdate::CalcFlowField()` 的非物理分支报出
-cell/field/value；拿到位置后再改。**residual pass 之前不得声称 8 zone 已通过、不得引用 8:1。**
+打印 NaN 步的 `q`/`dq`/`gama`/`timestep`（现有 trace 被 `outerSteps <= 2` 限制，抓不到第 3 步
+失败现场），或让 `NsUpdate::CalcFlowField()` 的非物理分支报出 cell/field/value（当前只对固定
+探针 `DumpProbeInfo()` 后静默 `SolutionFix()`）；旧的 stale 梯度→gamma 假设与现码不符
+（`NsCalcGamaT` 用常量 `gama_ref`，不读 `dqdx`），以 trace 数据裁决。拿到位置后再改。
+**residual pass 之前不得声称 8 zone 已通过、不得引用 8:1。**
 
 ## 5. 已知坑与设计约束（只加有长期价值的）
 
@@ -200,7 +207,8 @@ cell/field/value；拿到位置后再改。**residual pass 之前不得声称 8 
 - **SSH 密钥**：更换密钥后必须 `ssh-keygen -y -f <私钥> > <私钥>.pub` 重生成 `.pub`，
   否则 SSH offering 旧指纹→`Permission denied`。验证指纹用 `ssh-keygen -y -f` 管道，
   不要用 `ssh-keygen -lf <私钥>`（读 `.pub` 缓存，给假答案）。私钥权限 600。
-  新密钥 2026-11-27 下载，**2026-12-27 到期**；备份 `~/.ssh/backup-20261127/`。
+  2026-11-27 那对密钥已于 **2026-12-27 到期**，且当前环境未装（`~/.ssh/config` 无
+  `kseshell`/`zzeshell` 条目）；恢复 SSH 先重新换 KEY，再按本条指纹流程验证。
 - **shell 续行**：`VAR=... \` 中间插 `#` 注释会终止续行，env 全部丢失（作业 `129044654`
   计时全 0）。注释写在整条命令上方。
 - **门禁数值 fail 也要出报告**：`f2-main-solver-cross-backend-residual.sh` 捕获 `numeric_rc`

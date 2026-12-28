@@ -1,6 +1,6 @@
 # OneFLOW 长期分阶段开发计划（accelerator 主线）
 
-> 2026-11-29 核对。本文维护完整路线、稳定编号和阶段退出门。
+> 2026-12-28 核对。本文维护完整路线、稳定编号和阶段退出门。
 > [Living TODO](oneflow-development-todo.md) 维护当前执行切片。
 > 集群流程见 [Kunshan CI](../../ci/kunshan/README.md)。
 
