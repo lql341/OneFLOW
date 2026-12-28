@@ -2,14 +2,23 @@
 
 本页跟踪 [Phase Plan](oneflow-development-plan.md) 的当前切片。父项和子项沿用计划编号；更细的执行步骤记在对应子项下。当前验收完成后移出本页，将复验结论和证据索引留在计划或对应报告。
 
-## 当前状态（2026-11-29 核对）
+## 当前状态（2026-12-28 核对）
 
-分支 `dev`，与 `origin/dev` 同步，收口时工作树干净；local/origin/upstream `master` 三端均为
-`701234a71`，已并入 `dev`。本轮 2026-11-29 诊断已收口为两个提交：
-`b8c5748c7`（`UNsUpdate.cpp` q 回刷顺序修复 + `ci/kunshan/` 两个工具与门禁参数）、`29ee00237`
-（本页 / Phase Plan / AI_CONTEXT / handoff 等文档）。文档提交后 HEAD 会继续前移，
-**当前 SHA 一律以 `git rev-parse --short HEAD` 为准**，不要把本页的 SHA 当成实时值。更早的代码
-基线是 `7b97d2b52`，文档基线 `824c352cf`。
+分支 `dev`，与 `origin/dev` 同步，工作树干净。2026-12-28 已把 origin/master（`d9b1a5cef`，
+2026-12-24 tip）合并入 `dev`，合并提交 `896be48b3`：1032 文件（+147960/−3568），全部来自
+master 的 hexin 线（CI workflow、geometry/mesh/io/partition 等）。**合并未触 `codes/accel/`、
+`codes/ns/`、`codes/uns/` 与 `ci/kunshan/`（diff 为空），加速主线数值基线不变**；
+下次集群验证以合并后的 HEAD 为基线重新构建。AGENTS.md §F 已随合并更新（按 delivery batch
+打包提交，仍要求分清 review/revert 边界）。本页 2026-11-29 的集群诊断仍是最近一轮集群工作，
+收口为两个提交：`b8c5748c7`（`UNsUpdate.cpp` q 回刷顺序修复 + `ci/kunshan/` 两个工具与门禁
+参数）、`29ee00237`（本页 / Phase Plan / AI_CONTEXT / handoff 等文档）。文档提交后 HEAD 会
+继续前移，**当前 SHA 一律以 `git rev-parse --short HEAD` 为准**，不要把本页的 SHA 当成
+实时值。更早的代码基线是 `7b97d2b52`，文档基线 `824c352cf`。
+
+**集群接入（2026-12-28 实测）**：OpenAPI（`--region 11250`）可用、队列空；SSH 后端在当前
+环境不可用——本机 `~/.ssh/config` 无 `kseshell`/`zzeshell` 条目、无对应密钥，文档记录的
+2026-11-27 那对密钥已于 **2026-12-27 到期**。日志查看改走 OpenAPI `logs --path`，或先重装
+密钥再恢复 SSH 交互诊断（备份说明见 handoff §1）。
 
 **本页就是加速器主线的活 handoff**：当前状态、活动切片和证据索引都在这里；固定路径/命令见
 [当前交接](../handoff/oneflow-current-handoff.md) §1–§3，坑见 §5，导航与当前摘要见
@@ -99,8 +108,9 @@ residual 仍 fail。**未 pass 前不报 8:1 加速比。**
   - **已确认的根因**：`UNsUpdate::UpdateFlowField()` 因 `UseHipDeviceStateUpdate()` 对 `vismodel!=0` 返回 false 而走 host 路径；该路径逐单元算出新 q 写入 host 场后，紧接着的 `NsRefreshHostStateMirror()`（`codes/ns/src/NsRhs.cpp:111`，经 `RefreshHostPrimitiveState()`）做 **device→host** 覆盖，把刚算出的更新抹回旧设备值；`NotifyHostFieldStateModified()` 只 bump generation、不写设备。结果每步更新都被抵消，残差从第 3 步冻结、`state_update=0`。
   - **已证实有效的修复（提交 `b8c5748c7`）**：把 `NsRefreshHostStateMirror()` 移到 host 更新循环**之前**让 host 读到当前 q，循环后只保留 `NotifyHostFieldStateModified()`。作业 `129295049`：aero `3.89e-2 → 0.0`、residual `1.4e-4 → 2.09e-10`、冻结消失。
   - **仍未解决**：第 3 步起 `-nan`，residual 仍 fail。`UNsInvFlux.cpp` / `UNsGrad.cpp` 的梯度同步实验（`129295463`）无效已回退，未进入提交；`b8c5748c7` 只包含 `UNsUpdate.cpp` 这一处数值改动。
-  - **NaN 的可能机制（未证实）**：`NsRefreshHostStateMirror()` 刷 q 后调用 `NsCalcGamaT()`（`codes/ns/src/NsRhs.cpp:135`）用 **host 梯度 `dqdx`** 算 gamma，但 `RefreshHostPrimitiveState()`（`HipFluxBackend.hip:5210`）只刷 q、不刷梯度 → gamma 可能来自 stale 梯度，`QToPrim` 后密度/压力变 NaN。
-  - **下一步（按证据，不叠加假设）**：先定位第 3 步 NaN 的字段与单元——扩展 `ONEFLOW_TRACE_POINTS`（`UNsUpdate.cpp`）打印 NaN 步的 `q`/`dq`/`gama`/`timestep`，或让 `NsUpdate::CalcFlowField()` 的非物理分支（`codes/ns/src/NsUpdate.cpp:65`）报出 cell/field/value。拿到位置后再改代码，改完重跑 8 zone 门禁才算验证。**residual pass 之前不得声称 8 zone 已通过、不得引用 8:1。**
+  - **NaN 的可能机制（未证实；2026-12-28 代码核对后存疑）**：原假设是 `NsRefreshHostStateMirror()` 刷 q 后调用 `NsCalcGamaT()` 用 **host 梯度 `dqdx`** 算 gamma（`RefreshHostPrimitiveState()`（`HipFluxBackend.hip:5210`）只刷 q、不刷梯度）。2026-12-28 核对当前代码：`NsCalcGamaT()`（`codes/ns/src/NsRhs.cpp:73`）非 chem 分支用常量 `nscom.gama_ref` + 刷后的 q 算温度，chem 分支为空，**不读 `dqdx`**——假设与现码不符，是否成立以 trace 数据裁决，不得按它直接改码。
+  - **trace 现状（2026-12-28 核对）**：`UNsUpdate.cpp` 的 `ONEFLOW_TRACE_POINTS` 分支（约 :283）被 `Iteration::outerSteps <= 2`、固定 `probeCell=254656`、最多 8 条输出限制——**NaN 从第 3 步开始，现有 trace 抓不到失败现场**；扩展时必须放开步数限制。
+  - **下一步（按证据，不叠加假设）**：先定位第 3 步 NaN 的字段与单元——扩展 `ONEFLOW_TRACE_POINTS`（`UNsUpdate.cpp`）打印 NaN 步的 `q`/`dq`/`gama`/`timestep`，或让 `NsUpdate::CalcFlowField()` 的非物理分支（`codes/ns/src/NsUpdate.cpp:65`，当前只对固定探针 `DumpProbeInfo()` 后静默 `SolutionFix()`）报出 cell/field/value。拿到位置后再改代码，改完重跑 8 zone 门禁才算验证。**residual pass 之前不得声称 8 zone 已通过、不得引用 8:1。**
   - [x] `HipBoundarySupported` 的 `vismodel!=0` 硬拒绝已去掉（`codes/ns/src/NsSolverImp.cpp`，提交 `ab7a40fa8`）；kernel 补 viscous 壁面、symmetry ghost、bcQ 覆盖所有 BC。
   - [x] `bnd_kernel 2.78 / bnd_ghost_copy 10.04 / boundary_device 89.19ms`，`boundary_calc_face_bc` 归零；aero max_rel=0。
   - [x] **已排除 SA 移植的影响**：SA 设备化前后 res/turbres 逐位相同，证明这 1.808e-12 来自 NS 非壁面 BC，与湍流无关。
