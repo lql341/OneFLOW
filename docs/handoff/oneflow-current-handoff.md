@@ -1,7 +1,8 @@
 # OneFLOW 交接（living）
 
-> 2026-12-28（第二轮）核对。工作分支 `dev`，当前接手项为 B.4.1 的多区（8 zone / 8 rank）L4：
-> 第 3 步 NaN 已定位到单一根因（host 接口 ghost 被未交换的接收缓冲清零），待一处修复；B.5.1 LU-SGS 是待决策的性能项。
+> 2026-12-28（第三轮）核对。工作分支 `dev`，当前接手项为 B.4.1 的多区（8 zone / 8 rank）L4：
+> 第 3 步 NaN 已修复（F2，`HostInterfaceSkipped()` 只在设备拥有全部 halo 时为真），residual 降到 1.406e-12、
+> 距 1e-12 门禁差 1.4 倍，剩余为独立的第二偏差，待判别实验定位；B.5.1 LU-SGS 是待决策的性能项。
 > 历史测量和旧章节从 Living TODO 的证据索引进入。
 
 > **这是唯一的交接文档，就地更新，不再按日期新建。**
@@ -16,8 +17,8 @@
 ## 0. 60 秒上手
 
 1. 读 `AGENTS.md`（分支模型、门禁顺序、口径纪律、工作区规则）。
-2. 打开 **Living TODO 当前切片**。当前焦点是 8 zone / 8 rank 的 L4：第 3 步 NaN 已定位到单一根因
-   （HIP 多区接口路径把未交换的接收缓冲 unpack 进 host 接口 ghost，见 §4），下一步是一处修复 + 8 zone 门禁；
+2. 打开 **Living TODO 当前切片**。当前焦点是 8 zone / 8 rank 的 L4：第 3 步 NaN 已修复（F2，见 §4），
+   residual 1.406e-12 仍 fail（门禁 1e-12），下一步是状态块里设计好的第二偏差判别实验（q 校验和两臂比对）；
    1 zone / 1 rank 已通过 200 步门禁。B.5.1 LU-SGS 设备化是待你拍板的性能项。
    **主线优先级只以 Living TODO 当前切片 为准**；本文只记“怎么跑”和“已经踩过的坑”，
    两边不一致时改本文，不要改 todo 的台账。
@@ -96,6 +97,8 @@ $HOME/oneflow/scripts/build-app.sh                    # 增量编译（两步 ma
 $HOME/oneflow/scripts/gate.slurm                      # 3 步 trace + 200 步 XB + 500 步分项 + 3x1000 步
 $HOME/oneflow/scripts/paired-ab.slurm                 # 同二进制 paired A/B
 $HOME/oneflow/scripts/cpu-regression.slurm            # CPU 五算例 normal/strict
+$HOME/oneflow/scripts/of-nantrace.slurm               # L4 诊断：sync→build→8 步两臂 trace→trace-lines.txt
+$HOME/oneflow/scripts/of-nanfix-gate.slurm             # L4 修复门禁：同流程不开 trace，OF_STEPS 默认 200，exit 跟 residual verdict
 $HOME/oneflow/scripts/cleanup.sh                      # 日志/快照/attic 轮转
 
 # 提交（唯一方式，OpenAPI）
@@ -129,7 +132,7 @@ L3 full-dev 200 步 `129048798`：residual `3.2e-20`、aero `0`，三判据全 y
 端到端 2.42× 是 1 核 / 1 DCU 口径，不可与 18.5×（8:1 无粘）混谈。
 完整数值与证据索引见 [Living TODO](../plans/oneflow-development-todo.md)。
 
-**8 zone / 8 rank（仍未通过；根因已定位，待修复）**：历史三分法（全 host `129082789` pass /
+**8 zone / 8 rank（仍未通过；第 3 步 NaN 已修复，residual 差 1.4 倍，第二偏差待定位）**：历史三分法（全 host `129082789` pass /
 device flux on + 梯度 off `129083701` pass / 双 on `129056842` fail）与 2026-11-29 六次诊断把问题
 收到 state 所有权：`b8c5748c7` 把 `NsRefreshHostStateMirror()` 移到 host 更新循环之前，aero
 `3.89e-2 → 0.0`、冻结消失，但第 3 步起 `-nan`（`129295049`）。
@@ -151,11 +154,22 @@ device flux on + 梯度 off `129083701` pass / 双 on `129056842` fail）与 202
 host 的 γ/visl/vist 没有设备来源。host LU-SGS 是上扫掠第一个访问 ghost 邻居的阶段，`0/0` 从
 `nCells-1` 灌满 `dq` → `q` → 残差。1 zone 无接口不触发，所以全过。旧「stale 梯度→gamma」假设证伪。
 
-**下一步（一处修复，然后门禁）**：把 host 接口 pack/unpack 的跳过条件与交换跳过对齐
-（`InterfaceTaskReg.cpp` 字段循环纳入 `HostInterfaceSkipped()`），host 接口 ghost 交给既有镜像链
-（q：D2H 刷新；γ：`NsCalcGamaT(F_GHOST)`；粘性：`CalcLaminarViscosity(F_GHOST)`）。先 8 步 trace
-（`TRACE_ZEROGHOST` γ0/ρ0 为 0、无 `FACENAN`），再 20/200 步三判据 + CPU 五算例。
-**residual pass 之前不得声称 8 zone 已通过、不得引用 8:1。**
+**2026-12-28 修复轮（HEAD `a2ef4ccd8` + 一处修复，8 步带 trace）**：
+- `133090982` F1（`InterfaceTaskReg.cpp` 跳过 host 状态字段的 pack/unpack）：零态 ghost 全 0、无 NaN、
+  aero 0、device-path usable、**residual 1.405e-12 fail**。
+- `133092223` F2（**保留**，`InterfaceTask.cpp::HostInterfaceSkipped()` = `HipDeviceGradientInterfaceEnabled(vismodel!=0)`，
+  粘性多区算例保留完整 host 交换）：同样全 0、无 NaN、aero 0、usable、**residual 1.406e-12 fail**。
+- F1/F2 残差曲线逐位相同 ⇒ 剩余偏差与 ghost 所有权无关：step 1 只有 res4 差 8.7e-14，之后 eq2/eq5
+  线性漂移 +1.5e-13/步，1 zone 没有——**第二偏差，未定位**。
+
+**状态**：NaN 根因 **Verified-fixed**（两形态互证）；8 zone 门禁 **Partial**（residual fail 1.4 倍，aero/device-path pass）。
+**不得声称 8 zone 通过、不得引用 8:1。**
+
+**下一步（Living TODO 状态块有完整设计）**：在 `UNsUpdate.cpp` 的 `TRACE_UPD_POST` 行加每方程 `sum(q)`/`sum(|q|)`/`max(q)`
+校验和（只读、无 D2H），8 步 trace 比两臂 step 1：相同 ⇒ res4 差是范数口径，去 step 2 之后找漂移；不同 ⇒
+按方程追 step 1 的 RHS（接口面 vs 边界面）。**不要用 `ONEFLOW_UNS_STAGE_TRACE_FILE` 做 HIP 臂对比**（HIP 下多一次
+D2H 镜像刷新，可能复现 `b8c5748c7` 之前的覆盖）。定位后修复一处 → `of-nanfix-gate.slurm`（200 步三判据）→
+CPU 五算例 + HIP contract test → 才更新结论。正式门禁前仍可先用 `OF_STEPS=20` 短跑。
 
 ## 5. 已知坑与设计约束（只加有长期价值的）
 
@@ -186,6 +200,10 @@ host 的 γ/visl/vist 没有设备来源。host LU-SGS 是上扫掠第一个访�
   仍把未交换的接收缓冲 unpack 进 host 接口 ghost（q/tempr/gama/visl/vist 全零）。host LU-SGS 上扫掠第一个
   访问 ghost 邻居，γ=0 ⇒ `c²=0` ⇒ `x1=0/0`，ρ=0 ⇒ Roe `p/ρ=0/0`。`-nan`/`0x7ff8` 位模式只是传播表象
   （x86 不定值 0xfff8 为 `-nan`，设备镜像回来的保持载荷），**不要按位模式推断 NaN 出生地**。
+- **跳过 host 接口交换的前提是设备拥有*全部* halo**：`ExchangeHipInterfaceQ` 只接管 q，梯度 halo 在粘性算例仍
+  走 host（`HipDeviceGradientInterfaceEnabled(true)` 恒 false）。`CUpdateInterface` 的跳过对整个 dataBook（state+grad）
+  生效，所以不能「只跳过 state 字段」——F1 试过（`133090982`）：NaN 也消失，但 host ghost 梯度仍读未交换的缓冲，
+  设计上不对；F2（保留）让粘性算例根本不跳过 host 交换。两种形态残差逐位相同，说明这个选择不影响第二偏差。
 - **普查非有限值时也要数零**：γ=0/ρ=0 的 ghost 是“有限”的，census 显示全 0 却仍能算出 NaN；
   残差的注册名是 `res`（`FieldHome::GetResidualField()`），字面 `"rhs"` 不存在、`GetFieldPointer` 静默
   返回 nullptr，会让“没扫到”看起来像“有限”。

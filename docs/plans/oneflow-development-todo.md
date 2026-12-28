@@ -2,20 +2,30 @@
 
 本页跟踪 [Phase Plan](oneflow-development-plan.md) 的当前切片。父项和子项沿用计划编号；更细的执行步骤记在对应子项下。当前验收完成后移出本页，将复验结论和证据索引留在计划或对应报告。
 
-## 当前状态（2026-12-28 第二轮：L4 NaN 已定位）
+## 当前状态（2026-12-28 第三轮：L4 NaN 已修复，residual 仍差 1.4 倍门禁）
 
-分支 `dev`，工作树干净。2026-12-28 上午已把 origin/master（`d9b1a5cef`）合并入 `dev`（`896be48b3`），
-下午在同一 HEAD（`adcccbe96`）上做了 **B.4.1 L4 的 NaN 诊断轮**：**只改诊断输出、不动一行数值逻辑**，
-五个昆山作业把 step 3 `-nan` 收敛到**单一根因**（见 L4 的新小节）。诊断改动（`UNsUpdate.cpp` /
-`NsUpdate.cpp` / `NsRhs.cpp` / `UNsLusgs.cpp` 的一组 `ONEFLOW_TRACE_POINTS` 输出，加 `Grad.cpp` /
-`UNsInvFlux.cpp` / `UNsVisFlux.cpp` 的探针越界守卫）与本轮文档同一个 delivery batch 提交；
-修复**尚未开始**，8 zone 仍 fail，**不得声称 8 zone 通过、不得引用 8:1**。**当前 SHA 一律以
-`git rev-parse --short HEAD` 为准**。上一次数值改动仍是 2026-11-29 的 `b8c5748c7`（q 回刷顺序）。
+分支 `dev`，与 `origin/dev` 同步，工作树干净。2026-12-28 上午把 origin/master（`d9b1a5cef`）合并入 `dev`
+（`896be48b3`）；下午两个 delivery batch：`a2ef4ccd8`（L4 NaN 诊断轮：只改诊断输出，五个昆山作业把
+step 3 `-nan` 收敛到单一根因）与随后的 **F2 修复**（`InterfaceTask.cpp::HostInterfaceSkipped()` 只在设备
+拥有全部 halo 时跳过 host 接口交换；粘性算例保留完整 host 交换）。修复已在昆山 8 步验证：
+**NaN 消失、零态 ghost 归零、aero `0`、device-path usable**，residual 从 `-nan` 变为 **1.406e-12**
+（门禁 1e-12，**仍 fail**，超 1.4 倍）。剩余的是一个**独立的第二偏差**（step 1 的 res4 差 8.7e-14，
+之后 eq2/eq5 线性漂移 +1.5e-13/步，与 ghost 所有权无关，1 zone 没有），见 L4 小节。
+**8 zone 仍未通过，不得声称 8 zone 通过、不得引用 8:1。当前 SHA 以 `git rev-parse --short HEAD` 为准。**
+
+**接手后第一件事（已设计好，未执行）——第二偏差的判别实验**：先回答"step 1 更新后两臂的 `q` 是否逐位相同"。
+做法：在 `UNsUpdate.cpp` 的 `TRACE_UPD_POST` 行加每方程 `sum(q)`/`sum(|q|)`/`max(q)` 校验和（只读、无 D2H、
+两臂同一代码路径），用 `of-nantrace.slurm`（`OF_STEPS=8`）跑一轮，比较两臂 step 1 的校验和。
+- 相同 ⇒ res4 的 8.7e-14 只是设备归约/范数口径差，漂移来自 step 2 之后（下一个嫌疑：接口面邻域的 host
+  ghost 梯度/粘性通量，可用 `TRACE_RHS AFTER_VIS` 的逐 cell 版本追）；
+- 不同 ⇒ step 1 的 RHS 就有真实差，按 `sum` 不同的方程直接追接口面 vs 边界面的通量。
+**不要用 `ONEFLOW_UNS_STAGE_TRACE_FILE` 做 HIP 臂对比**：它在 HIP 下会额外触发一次 D2H 镜像刷新
+（arch 文档记录过"不开 STAGE_TRACE 避免诊断 D2H 污染"），可能复现 `b8c5748c7` 之前的 host 覆盖问题。
 
 **合并后的两点事实（本轮首次在合并后 HEAD 上重建时测得）**：(1) 全量构建通过（sync 3 min +
 configure/build 4 min），`codes/accel|ns|uns|residual|implicit` 与 11-29 完全相同；
-(2) **CPU oracle 的 8 zone 残差与 `129295049` 相比在 ~1e-10 相对量级上不同**（如 step 3
-`5.35216665781478e-06` → `…06780705e-06`），来源是合并带入的 `codes/geometry`（101 文件）或
+(2) **CPU oracle 的 8 zone 残差与 `129295049` 相比不再逐位相同**（step 3：res1 差 1.4e-12 相对、res4 差
+2.7e-9 相对，方程而异），来源是合并带入的 `codes/geometry`（101 文件）或
 `codes/CMakeLists.txt`（host CXX flags 现为 `-fopenacc -foffload=disable`）。门禁两臂在同一作业同一二进制上比较，
 不受影响；**但跨合并线的残差数字不可直接对比**。
 
@@ -53,10 +63,9 @@ sha256）→ 作业内 `of-sync-src.sh` 解包 → `build-accel.sh --configure-o
 是否其实已提交，再决定是否重试，禁止无脑重投。8 rank / 1 DCU 用 `--nodes 1 --cpus 8 --dcus 1
 --memory 27G --queue kshdnormal`（32G 会被 DefMemPerCPU 拒）。
 
-**当前焦点**：B.4.1 的 L1–L3（1 zone / 1 rank）已全过；8 zone / 8 rank full-dev 的第 3 步
-`-nan` **已定位到单一根因**（HIP 多区接口路径把未交换的接收缓冲 unpack 进 host 接口 ghost，
-γ=0/ρ=0 的 ghost 在 host LU-SGS 上扫掠里产生 `0/0`，详见 L4 的 2026-12-28 小节）。下一步是
-**一处修复 + 重跑 8 zone 三判据门禁**；**未 pass 前不报 8:1 加速比**。
+**当前焦点**：B.4.1 的 L1–L3（1 zone / 1 rank）已全过；8 zone / 8 rank full-dev 的第 3 步 `-nan`
+**已修复**（F2：粘性多区算例保留完整 host 接口交换），residual 从 `-nan` 降到 **1.406e-12**，距 1e-12 门禁
+还差 1.4 倍——剩余是独立的第二偏差（见 L4）。下一步是按状态块的判别实验定位它；**未 pass 前不报 8:1。**
 
 ## 历史基线（2026-11-22 轮次，只作对照）
 
@@ -99,7 +108,7 @@ sha256）→ 作业内 `of-sync-src.sh` 解包 → `build-accel.sh --configure-o
   - [x] **L1 host-flux 20 步**：`evidence/gate/128965585-b41sym`，residual/aero 均 `max_rel=0`。当时两臂都不走 device flux，所以这一级只隔离了 boundary 一项。
   - [x] **L2 full-dev 20 步**：`evidence/gate/129045272-b41sym`，`DEVICE_FLUX_ON=yes`、`DEVICE_GRADIENT_ON=yes`、`TIMING_USABLE=yes`（parse exit 0），residual `6.776264e-21` pass、aero `0`。
   - [x] **L3 full-dev 200 步**：`evidence/gate/129048798-b41sym`，同三判据全 yes，residual `3.218725e-20` pass（row 179 field 6）、aero `0`，两臂 rc=0。`flow` 仍是 level2 历史槽 `binary_byte_diff`，属已知项，不影响续算。
-  - [ ] **L4 8 zone / 8 rank（未通过；已定位到 state 所有权，正在收敛）**：上述 L1–L3 都是 **1 zone / 1 rank**。8 zone 的 flagship full-dev 数值 fail。
+  - [ ] **L4 8 zone / 8 rank（未通过；第 3 步 NaN 已修复为 2026-12-28 的 F2，residual 1.406e-12 距 1e-12 门禁差 1.4 倍，第二偏差待定位）**：上述 L1–L3 都是 **1 zone / 1 rank**。8 zone 的 flagship full-dev 数值 fail。
   - **初始三分法（历史证据）**：全 host `129082789` residual 0 pass；device flux on + 梯度 off `129083701` residual 3.4e-21 pass；双 on `129056842` residual 2.0e-6 fail。8 zone 下 aero 3.6e-2 的差在纯 host 对照里同样存在（分区累加顺序差异），aero 闸门只对单 zone 有效。这一阶段把问题指向「device 梯度链」，但后续六次集群实验改变了结论。
 
   **2026-11-29 集群诊断（全部经 scnet-hpc 在昆山 kshdnormal / 8 rank / 1 DCU 上实跑；证据在 `<ws>/evidence/gate/<jobid>/`）**
@@ -137,13 +146,22 @@ sha256）→ 作业内 `of-sync-src.sh` 解包 → `build-accel.sh --configure-o
     上扫掠第一个访问 ghost 邻居的阶段，于是 `0/0` 从 cell `nCells-1` 开始灌满 `dq` → `q` → 残差。
     1 zone 没有接口、不触发交换，所以 200 步全过。旧的「stale 梯度→gamma」假设**证伪**（γ 不来自梯度，是零填充）。
 
-  - **仍未解决**：residual 仍 fail；**修复尚未开始**。`b8c5748c7` 只包含 `UNsUpdate.cpp` 这一处数值改动。
-  - **下一步（修复一处，然后门禁）**：让 host 接口 pack/unpack 与交换决定一致——在
-    `InterfaceTaskReg.cpp` 的 `UploadInterfaceData`/`DownloadInterfaceData` 字段循环把
-    `HostInterfaceSkipped()` 纳入跳过条件（或等价地让 `ComputeSkipHostFieldPack` 在该模式下为真），
-    host 接口 ghost 交由既有镜像链维护（q 由 D2H 刷新、γ 由 `NsCalcGamaT(F_GHOST)`、粘性由
-    `CalcLaminarViscosity(F_GHOST)`）。改完先跑 8 zone 8 步 trace 确认 `TRACE_ZEROGHOST` 的 γ0/ρ0 为 0、
-    无 `FACENAN`，再跑 20/200 步三判据门禁并补 CPU 五算例。**residual pass 之前不得声称 8 zone 已通过、不得引用 8:1。**
+  - **2026-12-28 修复轮（HEAD `a2ef4ccd8` + 一处修复，昆山 8 rank / 1 DCU，8 步带 trace）**：
+
+    | 作业 | 修复形态 | 零态 ghost | NaN | aero | device-path | residual（8 步） |
+    |---|---|---|---|---|---|---|
+    | `133090982` | **F1**：`InterfaceTaskReg.cpp` 的 host 状态字段 pack/unpack 在 `HostInterfaceSkipped()` 下跳过，ghost 交给设备交换 + 镜像链 | 全 0（264 条 census） | 无 | 0 pass | usable | **1.405e-12 fail** |
+    | `133092223` | **F2（保留）**：`InterfaceTask.cpp::HostInterfaceSkipped()` 改为 `HipDeviceGradientInterfaceEnabled(vismodel!=0)`——只在设备拥有全部 halo 时跳过 host 交换；粘性算例保留完整 host 交换（state + 梯度） | 全 0 | 无 | 0 pass | usable | **1.406e-12 fail** |
+
+    - 两种形态下 HIP 臂都跑完 8 步 rc=0，门禁首次完整写出 `cross-backend.tsv` 与 `device-path.txt`。
+    - **保留 F2 的理由**：粘性算例的梯度 halo 没有设备路径（`HipDeviceGradientInterfaceEnabled(true)` 恒 false），
+      F1 会让 host ghost 梯度继续读未交换的缓冲；F2 让粘性路径回到与 CPU 同一套 host 交换语义，且 resident
+      账本（`trackResidentHalo`/`MarkLocalHostGhostsModified`/`SyncLocalResidentGhostStates`）自洽。
+    - **第二偏差（Partial，未定位）**：F1 与 F2 的残差偏差曲线**逐位相同**（3 位有效数字）⇒ 与 ghost 所有权无关。
+      step 1：res1/2/3/5 逐位一致，只有 res4（w 动量，1.3e-7）差 8.7e-14（相对 6.9e-7）；step 2 起
+      eq2/eq5 **线性漂移 +1.5e-13/步**，step 8 为 1.4e-12；按斜率 200 步约 3e-11 仍 fail。1 zone 200 步是
+      3.2e-20，**多区特有**，此前被 NaN 盖住。注意门禁 `rel=|a-b|/max(1,|a|,|b|)` 在残差量级 1e-5~1e-7
+      等于绝对差，所以 1e-12 对 res4 实际是 ~1e-5 相对、对 res2 是 ~1e-7 相对。
   - **可复用诊断（已入库）**：`ONEFLOW_TRACE_POINTS` 现在覆盖 NaN 首现步（`ONEFLOW_TRACE_MAX_STEPS`，
     默认 16），打印 `q/dq/res/gama/timestep` 探针行 + 全输入非有限 census + 首病 cell 行；
     `TRACE_RHS` 逐项、`TRACE_LUSGS` 四点、`FACENAN` 面行、`TRACE_ZEROGHOST` 零态 ghost；`NsUpdate::CalcFlowField()`
@@ -228,6 +246,7 @@ sha256）→ 作业内 `of-sync-src.sh` 解包 → `build-accel.sh --configure-o
 - **B.4.1 L2/L3（full-dev）**：`evidence/gate/129045272-b41sym`（20 步，三判据 yes）、`evidence/gate/129048798-b41sym`（200 步，residual 3.2e-20 / aero 0）
 - **B.5.1 full-dev 基线**：同 `129048798`，LU-SGS 占 HIP 顶层 52.7%，端到端 2.42×
 - **B.4.1 L4 NaN 诊断轮（2026-12-28，HEAD `adcccbe96` + 诊断输出）**：`evidence/gate/133082409`（step 2 `dq` 全 NaN）、`133084154`（LU-SGS 全部输入有限）、`133084948`（上扫掠首 cell）、`133085783`（面行：γ=0 ghost）、`133087153`（零态 ghost 时序）；`133080823` 是探针越界 abort 的反例。
+- **B.4.1 L4 修复轮（2026-12-28，HEAD `a2ef4ccd8` + F2）**：`evidence/gate/133090982`（F1：NaN 消失，residual 1.405e-12）、`133092223`（F2，保留：NaN 消失，residual 1.406e-12，aero 0，device-path usable）；两作业都含完整 `cross-backend.tsv`/`device-path.txt`/`trace-lines.txt`。
 - **混合路径反例（勿当基线）**：`evidence/gate/128983927-b41sym`，只设 batch allow，`gradient_kernel=0`
 - **SA 全链路**：`128693499-saport`（首版，b13r2n04）、`128694886-saport`（去无用上传后，b13r3n03）
 - 早期粘性：`xb-*` 历史作业（§5 早期记录已随 2026-11-28 文档收口删除，见下方历史快照链接）；H1/H2 与网格阶梯同理
@@ -236,7 +255,8 @@ sha256）→ 作业内 `of-sync-src.sh` 解包 → `build-accel.sh --configure-o
 
 集群作业脚本在集群侧 `<workspace>/scripts/`（不入库）。本轮已备好可直接复用的工具：
 `of-gradfix.slurm`（sync→configure→build→8 zone 门禁全流程）、`of-nantrace.slurm`（同流程，8 步、两臂
-开 `ONEFLOW_TRACE_POINTS`，产出 `trace-lines.txt`）、`f2-gradient-viscous-multizone-gate.sh`
+开 `ONEFLOW_TRACE_POINTS`，产出 `trace-lines.txt`）、`of-nanfix-gate.slurm`（同流程，不开 trace，
+`OF_STEPS` 默认 200，exit 码跟 residual verdict），`f2-gradient-viscous-multizone-gate.sh`
 （仓库内可复现门禁）、`compare_state_trace.py`（两臂 q 场比对）、`summarize-nan-trace.py`（trace 行汇总表）。路径用 runbook 的 `<workspace>`
 约定，仓库里不写账号与绝对路径。
 

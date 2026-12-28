@@ -34,6 +34,7 @@ License
 #include "UnsGrid.h"
 #include "FaceTopo.h"
 #include "DataBase.h"
+#include "Ctrl.h"
 #include "SolverDef.h"
 #include "FieldWrap.h"
 #include "SimuContext.h"
@@ -232,7 +233,17 @@ void ExportFixtureMetadataShard()
 #ifdef ONEFLOW_ENABLE_HIP
 bool HostInterfaceSkipped()
 {
-    return HipSkipHostInterfaceExchange() && ZoneState::nZones > 1;
+    if ( ! HipSkipHostInterfaceExchange() || ZoneState::nZones <= 1 ) return false;
+    // The resident device exchange replaces only the host *q* halo.  A viscous
+    // case keeps its gradient halo on the host (HipDeviceGradientInterfaceEnabled
+    // is false there), and its host readers (viscous flux, LU-SGS sweep) need
+    // the interface ghosts from the same-step exchange.  Skipping the host swap
+    // for it left the receive storage never filled while the per-field download
+    // still unpacked it: the interface ghosts were zeroed at every step
+    // boundary and the host LU-SGS upper sweep turned gamma = 0 / rho = 0 into
+    // 0/0 (the 8-zone step-3 -nan, jobs 133082409..133087153).  Skip the host
+    // exchange only when the device owns every halo.
+    return HipDeviceGradientInterfaceEnabled( vis_model.vismodel != 0 );
 }
 
 namespace {
