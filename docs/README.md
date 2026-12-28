@@ -41,8 +41,10 @@ renaming a document requires updating this index and all affected references.
 | Phase A–F roadmap and stable identifiers | [Development plan](plans/oneflow-development-plan.md) |
 | Current work slice, acceptance steps, and evidence | [Development TODO](plans/oneflow-development-todo.md) |
 | Living handoff: environment, fixed paths, startup order, and pitfalls | [Current handoff](handoff/oneflow-current-handoff.md) |
+| Floating-point build semantics and Strict/Fast selection | [Floating-point modes](runbooks/oneflow-floating-point-modes.md) |
 | Fixed Kunshan workspace paths, job rules, and cleanup | [Kunshan workspace runbook](runbooks/oneflow-kunshan-workspace-runbook.md) |
 | DCU porting method: contract → oracle → gate → benchmark | [DCU porting playbook](runbooks/oneflow-dcu-porting-playbook-20260903.md) |
+| S-bend STL/OCC route distinction, Frontal meshing, process timeouts, and CI diagnostics | [S-bend Gmsh runbook](runbooks/s-bend-gmsh-meshing.md) |
 | Main solver accelerator architecture and integration boundaries | [DCU architecture audit](architecture/oneflow-1d-euler-dcu-architecture-audit-20260904.md) |
 | Published reports | [Reports index](reports/README.md) |
 
@@ -142,9 +144,11 @@ Useful related entry points:
 | Topic | Document |
 |---|---|
 | Case lifecycle and incremental verification contract | [Case lifecycle contract](architecture/oneflow-case-lifecycle-contract.md) |
+| T-junction surface export ownership and cross-language wire contract | [T-junction surface export contract](architecture/oneflow-tjunction-surface-export-contract.md) |
+| Generic STL geometry processing interfaces and migration contract | [STL geometry processing framework](source/stl_geometry_processing_framework.rst) |
 | System architecture review | [Architecture review](source/architecture_review.rst) |
 | Runtime architecture | [Runtime architecture](source/runtime_architecture.rst) |
-| Mesh, grid topology, and Workbench architecture | [Mesh architecture](source/mesh_architecture.rst), [grid topology](source/grid_topology.rst), [Workbench architecture](source/workbench_architecture.rst) |
+| Native C++ mesh validator interface and evidence contract | [Native mesh validation](source/native_mesh_validation.rst) |\n| Mesh, grid topology, and Workbench architecture | [Mesh architecture](source/mesh_architecture.rst), [grid topology](source/grid_topology.rst), [Workbench architecture](source/workbench_architecture.rst) |
 | AI collaboration specification (English/Chinese) | [AI task template](AI_TASK_TEMPLATE.md), [Chinese counterpart](AI_TASK_TEMPLATE_zh_CN.md) |
 | AI context and handoff | [AI context](AI_CONTEXT.md) |
 | Documentation ownership and consolidation | [Documentation consolidation plan](plans/oneflow-documentation-consolidation-plan.md) |
@@ -153,3 +157,16 @@ Useful related entry points:
 The top-level index answers what the system contains, why it is organized this
 way, how its main flows work, and where the risks are. Topic documents explain
 the algorithms, contracts, and implementation details.
+
+
+## CI workflow architecture
+
+The CI entry points, validation tiers, and workflow modularization plan are documented in [CI Workflow Architecture](CI_WORKFLOW_ARCHITECTURE.md).
+
+## Cross-platform Python Tooling and GUI contracts
+
+Windows, Ubuntu, and macOS share the matrix in `.github/workflows/python-tools.yml`. It owns Python tooling, GUI/Runtime contracts, the Qt Workbench startup smoke test without native-tool probing, and related geometry-tool tests. GUI contracts are not a macOS-only workflow.
+
+The startup check is implemented in `tools.oneflow_gui.test_workbench_startup`, included by `tools.oneflow_gui.runtime_contracts`, and run on all three platforms through `tools.oneflow_gui.preflight`. It uses an isolated user-data directory and Qt's offscreen platform plugin to verify that the Workbench can be constructed without eagerly probing native tools.
+
+The macOS native CI continues to own Apple Clang, CMake/C++ builds, native tests, and Mesh-to-CFD validation. Removing duplicate GUI contract steps does not remove macOS native validation.

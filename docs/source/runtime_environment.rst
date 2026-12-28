@@ -42,6 +42,13 @@ command prints a human-readable report. The JSON form writes a machine-readable
 document to standard output. Its schema_version field versions the JSON
 contract independently of the application version.
 
+The build object also records floating_point_mode and
+relaxed_floating_point. Strict builds report STRICT and false; performance-first
+builds report FAST and true. These fields identify the floating-point contract
+selected at configure time and are included in saved Case and Workbench
+environment snapshots. They do not imply bitwise reproducibility across
+compilers or hardware.
+
 To run a normal CFD Case, pass the r command and the Case directory:
 
 .. code-block:: powershell
@@ -351,3 +358,87 @@ reported as available only when its runtime API symbol is visible in the
 process; otherwise it is explicitly not detected. Tests verify the response
 contract and status semantics, not a developer machine's CGNS/HDF5 path or
 version.
+
+
+Shared runtime probe and workflow capability assessment
+--------------------------------------------------------
+
+The Workbench Runtime Environment dialog and per-run evidence use the same
+Python service to launch the selected OneFLOW executable and validate the
+versioned JSON response. The dialog consumes a Workbench-owned, thread-safe
+capability snapshot: the first open performs lazy probes, later opens reuse the
+cached evidence, and the Refresh button explicitly repeats the probes. A
+successful OneFLOW probe establishes executable launch and schema
+compatibility; it does not claim that all workflow-specific dependencies are
+ready.
+
+Workflow requirements are separate from the executable's observed dependency
+list. A workflow declares which dependencies are required and which are
+optional. A dependency reported as ``disabled`` is explicit negative build
+evidence; ``not_detected`` and ``query_failed`` are unknown rather than proof
+that the library is absent. Missing required dependencies block the declared
+capability, while missing or unknown optional dependencies produce a degraded
+assessment. Capabilities without declared requirements remain not assessed.
+
+
+Python bytecode and source-tree isolation
+------------------------------------------
+
+Python chooses the bytecode destination for a module before executing that module's
+code. Therefore a package ``__init__.py`` cannot retroactively redirect its own
+first ``.pyc`` write. To guarantee that no first-import cache is written into a
+checkout, set ``PYTHONPYCACHEPREFIX`` in the process environment before starting
+Python. The shared runtime bootstrap (``oneflow_python_runtime.py``) then
+validates the selected location and applies it to subsequent imports; ``grid``
+and ``tools`` package entry points and direct STL-to-Gmsh dynamic loaders use
+that same policy. CI exports the cache environment before any Python command.
+
+The default user-data root is resolved dynamically from the current account's home directory; no developer name or machine-specific path is embedded in the project:
+
+* Windows: ``%USERPROFILE%/.oneflow/python/pycache/``;
+* Linux and macOS: ``$HOME/.oneflow/python/pycache/``.
+
+In code, this is ``Path.home() / ".oneflow" / "python" / "pycache"``. An absolute ``ONEFLOW_HOME`` overrides the default root and places the cache below ``ONEFLOW_HOME/python/pycache``. A relative ``ONEFLOW_HOME`` is not interpreted relative to the checkout; it falls back to the current user's default ``~/.oneflow`` root. An explicit ``PYTHONPYCACHEPREFIX`` has highest precedence. The resolved cache root must be outside the repository; a prefix inside the source checkout is rejected.
+
+For a local shell, export the values before invoking Python. In PowerShell:
+
+.. code-block:: powershell
+
+   if (-not $env:ONEFLOW_HOME) {
+       $env:ONEFLOW_HOME = Join-Path $HOME ".oneflow"
+   }
+   if (-not $env:PYTHONPYCACHEPREFIX) {
+       $env:PYTHONPYCACHEPREFIX = Join-Path $env:ONEFLOW_HOME "python/pycache"
+   }
+   if (-not $env:RUFF_CACHE_DIR) {
+       $env:RUFF_CACHE_DIR = Join-Path $env:ONEFLOW_HOME "python/ruff-cache"
+   }
+   python -m tools.oneflow_gui
+
+On Linux and macOS:
+
+.. code-block:: console
+
+   export ONEFLOW_HOME="${ONEFLOW_HOME:-$HOME/.oneflow}"
+   export PYTHONPYCACHEPREFIX="${PYTHONPYCACHEPREFIX:-$ONEFLOW_HOME/python/pycache}"
+   export RUFF_CACHE_DIR="${RUFF_CACHE_DIR:-$ONEFLOW_HOME/python/ruff-cache}"
+   python -m tools.oneflow_gui
+
+Ruff uses the separate ``RUFF_CACHE_DIR`` location under the same user-data
+root (``python/ruff-cache`` by default). The preflight passes this location
+explicitly to Ruff and rejects any cache directory inside the checkout.
+
+All Python-bearing GitHub Actions workflows use a separate per-job location
+under runner-provided ``RUNNER_TEMP``. They export ``ONEFLOW_HOME``,
+``PYTHONPYCACHEPREFIX``, and ``RUFF_CACHE_DIR`` through ``GITHUB_ENV`` before
+any Python command, including dependency installation, tests, and validation.
+installation, compilation, or tests. This works with Windows and Ubuntu
+hosted runners without depending on runner usernames or checkout paths.
+
+The source-artifact audit checks for ``__pycache__``, ``*.pyc``, ``*.pyo``, pytest, mypy, and Ruff cache artifacts. After upgrading an existing checkout, remove historical artifacts once with:
+
+.. code-block:: console
+
+   python -m tools.verification.python_source_artifact_audit --clean
+
+Then run the same command without ``--clean`` to verify that the source tree is clean. ``.gitignore`` is defense in depth only. The process environment is the only reliable way to redirect the first package cache; the bootstrap validates that policy and applies it to subsequent imports.

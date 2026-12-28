@@ -22,6 +22,57 @@ deviate, explain why, keep the exception narrow, and add evidence for the behavi
   Keep chronological handoff notes concise; do not turn them into the only place where
   permanent rules live.
 
+### Turn solved workflows into deterministic software
+
+- Once a workflow, rule, or integration pattern has been understood and repeated, make
+  that knowledge executable: encode it in schemas, declarative configuration, stable
+  interfaces, runtime discovery, generators, validators, and regression tests.
+- Do not make routine development depend on an AI agent or a human repeatedly scanning
+  source files, rediscovering conventions, interpreting prose contracts, or manually
+  registering the same capability in multiple layers. Those are deterministic software
+  responsibilities once the rules are known.
+- Prefer **declaration of differences, automatic derivation of common behavior**. A new
+  case should supply only its domain-specific parameters and genuinely new algorithmic
+  behavior. The runtime should derive supported implementations, execution routes,
+  catalog entries, GUI choices, and standard verification from shared metadata and
+  capabilities wherever those concepts are already supported.
+- Keep one authoritative definition for each fact. Avoid maintaining parallel hand-written
+  lists of cases, routes, implementations, or test registrations when they can be
+  discovered or generated reliably from that definition.
+- When an existing framework cannot express a genuinely new requirement, evolve the
+  shared framework once. After the extension is established, add deterministic tests and
+  tooling so later instances do not require rediscovery or another bespoke integration.
+- Measure architectural progress by the declining marginal effort of adding the next
+  similar feature—not by the number of abstractions, files, or lines added. A useful
+  regression check is whether a new instance in an already-supported family can be
+  introduced without editing shared runners, CLIs, catalogs, GUI registration, CI
+  workflows, or duplicate test scaffolding.
+
+### Optional dependency boundaries
+
+- A disabled optional dependency must be absent from the compile interface, not merely
+  absent from the final link. Do not expose its vendor types, constants, headers, or
+  implementation-only translation units to targets configured without that dependency.
+- Keep dependency-specific adapters and serializers behind the owning build option.
+  Where a public workflow entry point must remain linkable, provide an explicit
+  unavailable-capability implementation that fails with a clear diagnostic rather than
+  compiling a partial path or silently substituting values.
+- Add a CPU-only build/test configuration that exercises the disabled branch. A successful
+  configure step alone does not prove that optional dependency isolation is correct.
+- If core topology must retain external-format numeric IDs for compatibility, keep those IDs
+  in a project-owned enum/adapter; do not require the external library merely to compile
+  topology algorithms that do not perform I/O.
+- Apply optional-source filtering to every target that discovers the source tree,
+  including production object libraries and test-only libraries. Excluding a file
+  from a test target does not exclude it from the application target.
+- When a public function has a real implementation and an unavailable-capability
+  implementation, make the source selection mutually exclusive in every target.
+  Verify both the compile boundary and the final link; otherwise the fallback can
+  collide with the real implementation or remain absent from the application.
+- Keep legacy dispatch entries available when useful, but isolate optional headers
+  and give disabled entries an explicit diagnostic implementation. This preserves
+  dispatch behavior without leaking vendor types into the disabled build.
+
 ## 2. Keep the source tree clean and read-only during execution
 
 - Treat checked-in source and case-definition directories as immutable inputs during
@@ -64,11 +115,16 @@ deviate, explain why, keep the exception narrow, and add evidence for the behavi
 
 ### Path regression to remember
 
-A Windows CI test once compared a generated path using the normal profile path with an
-expected path expressed through an 8.3 short-name alias. Both paths referred to the same
-file, but direct `Path` equality (and normalization alone) did not express filesystem
-identity. The test now uses `os.path.samefile`. Preserve that distinction: path spelling,
-normalized path policy, containment, and filesystem identity are different questions.
+Cross-platform CI has exposed two forms of this same mistake: Windows may report
+the same directory through an 8.3 short-name alias (for example, `RUNNER~1` versus
+`runneradmin`), while macOS may expose a temporary directory through `/var` or
+`/private/var`. These spellings can identify the same filesystem object. Direct
+`Path` equality, string equality, and normalization alone are not substitutes for
+filesystem identity. When both paths exist, compare them with `os.path.samefile`
+(or `Path.samefile`). Preserve the distinction: path spelling, normalized path policy,
+containment, and filesystem identity are different questions. The shared
+`tools/oneflow_gui/path_utils.py` tests also cover Windows 8.3 aliases and paths whose
+final descendants do not yet exist.
 
 A documentation-root rename (the historical `doc` directory became `docs`) once changed
 the visible file links but left the directory-level path in the site-publish workflow as
@@ -125,6 +181,26 @@ serialization or UI-rendering boundary.
   frameworks and duplicate helpers.
 - Keep platform-specific behavior at a narrow boundary and expose portable semantics to
   callers.
+- Keep macOS CI at full functional parity with Ubuntu CI: the default build/install,
+  CTest, Python tool suites, OneFLOW regression tests, pinned native-tool integration
+  checks, evidence artifacts, and opt-in extended mesh-validation jobs must all have
+  corresponding macOS coverage. Preserve the same enabled MPI, CGNS, and METIS feature
+  set. Only adapt the compiler, package manager, executable/library paths, and genuinely
+  platform-specific runtime details; a GUI-only macOS workflow is not a substitute for
+  the full cross-platform validation graph.
+
+### Optional dependency types must not leak into disabled builds
+
+A public header may expose data that is also used by a backend-independent path,
+but it must not name a third-party type when that optional dependency is disabled.
+Use a project-owned index type that aliases the dependency type when enabled and
+has a documented backend-independent representation otherwise. Guard backend-only
+includes and calls with the same build definition. The disabled configuration must
+compile without relying on an accidentally installed SDK/header.
+
+Guard: the macOS CPU-only GeometryCore build compiles with
+`METIS_ENABLE=OFF`; keep that build in the cross-platform CI matrix and ensure
+structured partition data remains available without METIS.
 
 ## 6. Keep examples and tests honest
 
@@ -163,10 +239,19 @@ solver loop so the rules can be tested without a mesh, a solver, or a device.
 
 ## 7. Make each change a complete, reviewable slice
 
-- Prefer a coherent functional slice: implementation, discriminating tests, directly
-  related documentation, test inventory/CI registration, and evidence as applicable.
-- Do not split one behavior change into arbitrary file-by-file commits. Do not combine
-  unrelated changes merely to reduce commit count.
+- Prefer a coherent delivery batch: include implementation, discriminating tests,
+  directly related documentation, test inventory/CI registration, and evidence as
+  applicable.
+- Do not split work into arbitrary file-by-file or one-fix-per-commit submissions.
+  Batch mutually independent, low-risk changes that are ready together into one commit
+  when they do not require separate review, release, or rollback boundaries. This
+  reduces redundant CI runs and queue time.
+- Keep changes together when they form one behavior or architecture slice, even if they
+  touch many files. Split commits only when the changes have a meaningful independent
+  review/revert boundary, materially different risk, or dependency/order requirement.
+  Do not combine changes whose interaction would make validation or rollback ambiguous.
+- Prefer fewer, logically organized commits over many tiny commits; commit count is an
+  engineering cost because each pushed commit may trigger another CI cycle.
 - Preserve existing behavior unless an intentional change is documented and tested.
 - Avoid hard-coded build or test file lists when the project intentionally uses a
   discovery or glob mechanism; follow the established convention for that subsystem.

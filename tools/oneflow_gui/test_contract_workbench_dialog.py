@@ -875,7 +875,7 @@ class ContractWorkbenchDialogTest(unittest.TestCase):
             evidence_text = dialog.evidence_view.toPlainText()
             self.assertIn("[RESOLVED] python_test:", evidence_text)
             self.assertIn(
-                "ProcessControlTest.test_terminate_and_reap_waits_for_direct_child",
+                "test-id:runtime/gui-process-execution/process-control-wait",
                 evidence_text,
             )
             self.assertIn("Declaration: linked_not_executed", evidence_text)
@@ -897,7 +897,9 @@ class ContractWorkbenchDialogTest(unittest.TestCase):
                 for index in range(dialog.implementation_file_list.count())
             ]
             self.assertIn("tools/oneflow_gui/process_control.py", implementation_paths)
-            self.assertIn("tools/oneflow_gui/test_dialog.py", implementation_paths)
+            self.assertIn("tools/oneflow_gui/process_execution.py", implementation_paths)
+            self.assertIn("tools/oneflow_gui/background_task_host.py", implementation_paths)
+            self.assertIn("tools/oneflow_gui/test_process_execution.py", implementation_paths)
             self.assertFalse(dialog.open_source_button.isHidden())
             self.assertEqual(
                 dialog.open_actions_layout.indexOf(dialog.open_source_button), 0

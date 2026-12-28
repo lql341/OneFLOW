@@ -7,7 +7,7 @@ Purpose and status
 This page defines the target architecture and verification contract for native
 STL surface-file support in the C++ codes/geometry module.
 
-**Status: first C++ I/O slice implemented; CI verification pending.** The current Python implementation in
+**Status: native C++ STL I/O and read-only inspection are implemented; the new inspection slice is awaiting CI verification.** The current Python implementation in
 grid/stl_to_gmsh/converter.py is a separate planar-surface conversion tool. Its tests
 do not exercise OneFLOW's C++ geometry code. The native reader and writer
 are now implemented in StlMeshIO.h and StlMeshIO.cpp. Native GoogleTests are
@@ -71,11 +71,46 @@ Python. A first version can expose:
 * StlMesh: source header and ordered facet records;
 * StlMeshReader::Read(path, format);
 * StlMeshWriter::WriteASCII(path, mesh) and WriteBinary(path, mesh).
+  Both writers create missing parent directories before opening the output file,
+  so callers can write directly into nested case/workspace output layouts;
+* InspectStlMesh(mesh) for read-only facet and geometry diagnostics.
 
 Exact names may be adjusted to match existing OneFLOW naming conventions, but
 the ownership and data-preservation rules below are architectural invariants.
 The reader should return a value or throw a documented parse/I/O exception;
 it must not leave partially initialized global mesh state.
+
+Native CLI and first GUI operation
+------------------------------------
+
+The first end-user operation built on this module is ASCII/Binary STL format
+conversion. It is exposed by the shared ``OneFLOW_Geometry_CLI`` command::
+
+   OneFLOW_Geometry_CLI convert-stl --input source.stl \
+       --output converted.stl --format binary
+
+The destination format is explicit (``ascii`` or ``binary``); the source is
+structurally auto-detected. The command calls ``ConvertStlFile`` directly in
+the C++ geometry library. It does not invoke Python and does not depend on
+Gmsh, CGNS or Qt.
+
+The Mesh Generation & Conversion workbench exposes this operation through
+**STL Format Conversion (Native C++)...**. The GUI is an orchestration layer:
+it selects input/output paths, discovers the prebuilt geometry CLI, starts
+the process and displays its output. It never parses or rewrites STL records.
+A missing executable is reported with build guidance; the GUI does not compile
+the C++ target implicitly. Input and output paths must differ, so conversion
+cannot overwrite the selected source accidentally. The C++ ``ConvertStlFile``
+API also rejects identical or filesystem-equivalent source and destination paths,
+so the protection does not depend on the GUI.
+
+The CLI integration checks run the actual executable on both Linux and
+Windows. They cover ASCII → Binary → ASCII, Binary → ASCII with an 80-byte
+binary header beginning with ``solid``, and rejection of Binary → ASCII when
+a nonzero 16-bit facet attribute would otherwise be discarded. GUI tests
+cover the workbench entry and the exact native command argument contract.
+These tests complement, rather than replace, the C++ GoogleTests linked to
+the geometry library.
 
 STL data semantics
 ------------------
@@ -176,6 +211,86 @@ semantics, named boundary patches, physical groups, volume elements or solver
 boundary conditions. Those must come from external project metadata or later
 mapping contracts. A file being syntactically valid does not imply a closed,
 manifold or CFD-ready surface.
+
+Native STL inspection report
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+The C++ geometry library exposes ``InspectStlMesh`` through
+``StlMeshInspector.h``. It reports facet count, axis-aligned bounds, total
+surface area, degenerate facets, zero and non-unit stored normals, stored
+normal/winding disagreement, and the distribution of binary facet attribute
+values. The inspection is read-only: its topology pass computes temporary
+welded vertex IDs using the configured tolerance, but never changes the source
+vertices, normals, facet order, or surface connectivity. It does not repair the
+surface.
+
+The shared geometry CLI exposes the same implementation::
+
+   OneFLOW_Geometry_CLI inspect-stl --input model.stl
+   OneFLOW_Geometry_CLI inspect-stl --input model.stl --output report.json
+   OneFLOW_Geometry_CLI inspect-stl --input model.stl --topology-weld-tolerance 1.0e-8
+
+The command emits a versioned ``oneflow.stl-inspection-report`` JSON document
+to standard output and optionally writes the same document to a report file.
+The report now includes the existing native ``AnalyzeStlSurface`` result:
+welded vertices, edges, boundary and non-manifold edges, connected components,
+duplicate facets, Euler characteristic, signed volume, and explicit closure,
+genus-zero-shell and outward-orientation predicates. The topology stage uses
+the default weld tolerance of ``1.0e-9`` (overridable with
+``--topology-weld-tolerance``); the facet metrics remain independent of that
+tolerance.
+
+The JSON field ``topology_assessment`` is ``evaluated`` when topology analysis
+completed and ``unavailable`` when the analyzer rejects the input or cannot
+produce a finite result. In the latter case, ``topology_error`` carries the
+diagnostic, while already-computed facet metrics are retained. This is
+important for degenerate input: the Inspector still reports its facet quality
+even though the stricter shell analyzer cannot construct a topology result.
+An empty mesh likewise has no topology result.
+
+The Mesh Generation & Conversion workbench exposes this command through
+``STL Inspection (Native C++)``. The dialog only selects the source STL, optional
+JSON report destination and weld tolerance, then launches the prebuilt C++ CLI.
+It presents the native JSON diagnostics; Python does not calculate facet or
+topology metrics.
+
+The report always leaves CFD readiness as ``not_assessed``. A closed,
+outward-oriented, genus-zero shell is useful evidence for downstream meshing,
+but does not detect self-intersections, establish fluid-domain semantics, or
+certify that a volume mesh can be generated. The C++ GoogleTests cover closed
+and open shells plus topology-stage failure isolation; the cross-platform
+native CLI integration test parses the actual JSON output.
+
+Native closed-shell topology report
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+The native geometry layer now exposes ``AnalyzeStlSurface`` through
+``StlSurfaceTopology.h``. Its report is shared by the generic STL cutter and
+the STL-to-Gmsh closed-volume validation path; the conversion dispatcher no
+longer maintains a second, private implementation of edge incidence,
+connected-component and signed-volume checks.
+
+The report records welded vertex and edge counts, boundary and non-manifold
+edges, connected components, duplicate triangles, Euler characteristic and
+signed volume. ``IsClosedGenusZeroShell`` requires a closed two-manifold,
+exactly one connected component, no duplicate triangles and Euler
+characteristic 2. Outward orientation and positive enclosed volume remain a
+separate predicate through ``HasConsistentOutwardOrientation``. Keeping these
+predicates separate makes the evidence explicit: closure alone does not prove
+a single genus-zero fluid boundary or outward winding.
+
+Vertex welding is provided by the shared header-only
+``StlVertexWelding.h`` component. Both topology analysis and surface cutting
+use the same deterministic spatial-bucket search, strict distance tolerance,
+finite-coordinate checks and stable representative IDs. The matching rule is
+representative-based rather than transitive clustering: a point joins the
+earliest stored representative within tolerance. This keeps vertex identity
+consistent across geometry operations without changing the source STL.
+
+The current contract is intentionally conservative. It does not claim to
+repair self-intersections, resolve multiple fluid regions, or support branched
+cut loops. Those require additional geometric operations and their own
+fixtures; they must not be hidden inside the topology report.
 
 Reader/writer acceptance criteria
 ---------------------------------
@@ -369,8 +484,10 @@ extraction and Gmsh geometry generation. They have a different responsibility:
   Gmsh generation, and independent reference checks for selected format cases.
 * C++ Geometry adapter: native STL file I/O and source-facet preservation,
   integrated into the standard OneFLOW runtime and mesh conversion pipeline.
-* Later topology service: explicit vertex welding, connected components,
-  edge incidence, manifold checks and surface orientation diagnostics.
+* Native topology service: explicit vertex welding, connected components,
+  edge incidence, duplicate-face detection, Euler characteristic, manifold
+  checks and surface orientation diagnostics. The closed-shell STL-to-Gmsh
+  route and generic C++ cutter now consume the shared topology report.
 * Later conversion adapter: validated surface topology into a mesher or
   OneFLOW Mesh Core representation.
 

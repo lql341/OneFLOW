@@ -5,8 +5,6 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-import os
-import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -44,18 +42,27 @@ from .mesh_project import (
 )
 from grid.stl_to_gmsh.generate_stl_geometry import generate_geometry
 from grid.stl_to_gmsh.pipe_bend_geometry import generate as generate_pipe_bend
+from grid.stl_to_gmsh.pipe_tee_geometry import generate as generate_pipe_tee_stl
 from grid.stl_to_gmsh.generate_volume_mesh import (
     DEFAULT_MESH_SIZE,
     DEFAULT_SPHERE_STL,
     default_output_path,
     discover_gmsh,
 )
+from .command_line import format_command_arguments
 from .user_data_paths import UserDataPaths
 from .geometry_library_dialog import GeometryLibraryDialog
 from .cylinder_cut_dialog import CylinderCutWorkbenchDialog
 from .generic_surface_cut_dialog import GenericSurfaceCutDialog
+from .stl_surface_remesh_dialog import StlSurfaceRemeshDialog
+from .stl_format_conversion_dialog import StlFormatConversionDialog
+from .stl_inspection_dialog import StlInspectionDialog
 from .mesh_validation_dialog import MeshValidationDialog
 from .oblique_cylinder_cut_dialog import ObliqueCylinderCutDialog
+from .mesh_stage_registry import (
+    build_stage_generator_command,
+    discover_mesh_stage_cases,
+)
 
 
 class MeshGenerationDialog(QDialog):
@@ -87,6 +94,32 @@ class MeshGenerationDialog(QDialog):
         intro.setWordWrap(True)
         root.addWidget(intro)
 
+        registered_cases = discover_mesh_stage_cases(self._repository_root)
+        if registered_cases:
+            progressive_group = QGroupBox("Progressive Mesh Cases")
+            progressive_group.setObjectName("progressiveMeshCasesGroup")
+            progressive_layout = QVBoxLayout(progressive_group)
+            progressive_description = QLabel(
+                "Cases are registered from stage.json. Select one to inspect its "
+                "implemented and planned stages."
+            )
+            progressive_description.setWordWrap(True)
+            progressive_layout.addWidget(progressive_description)
+            for stage_case in registered_cases:
+                case_button = QPushButton(f"{stage_case['title']}...")
+                case_button.setObjectName(f"meshStageCase_{stage_case['id']}")
+                case_button.setMinimumHeight(54)
+                case_button.setToolTip(
+                    stage_case.get("description", "Progressive mesh case workflow.")
+                )
+                case_button.clicked.connect(
+                    lambda checked=False, definition=stage_case: RegisteredMeshCaseDialog(
+                        self._repository_root, definition, self
+                    ).exec()
+                )
+                progressive_layout.addWidget(case_button)
+            root.addWidget(progressive_group)
+
         geometry_library_button = QPushButton("Geometry Library...")
         geometry_library_button.setMinimumHeight(64)
         geometry_library_button.setToolTip(
@@ -113,6 +146,37 @@ class MeshGenerationDialog(QDialog):
         )
         generic_cut_button.clicked.connect(self._open_generic_surface_cut)
         root.addWidget(generic_cut_button)
+
+        surface_remesh_button = QPushButton("STL Surface Reparameterization & Remeshing...")
+        surface_remesh_button.setObjectName("stlSurfaceRemeshingButton")
+        surface_remesh_button.setMinimumHeight(64)
+        surface_remesh_button.setToolTip(
+            "Select and compare built-in sparse, radial, jittered and skewed planar STL "
+            "fixtures, or provide a custom STL; Gmsh performs the surface remeshing."
+        )
+        surface_remesh_button.clicked.connect(self._open_stl_surface_remeshing)
+        root.addWidget(surface_remesh_button)
+
+        stl_conversion_button = QPushButton("STL Format Conversion (Native C++)...")
+        stl_conversion_button.setObjectName("stlFormatConversionButton")
+        stl_conversion_button.setMinimumHeight(64)
+        stl_conversion_button.setToolTip(
+            "Convert ASCII STL and Binary STL through the native C++ OneFLOW_Geometry_CLI. "
+            "The GUI only selects files and launches the C++ implementation."
+        )
+        stl_conversion_button.clicked.connect(self._open_stl_format_conversion)
+        root.addWidget(stl_conversion_button)
+
+        stl_inspection_button = QPushButton("STL Inspection (Native C++)...")
+        stl_inspection_button.setObjectName("stlInspectionButton")
+        stl_inspection_button.setMinimumHeight(64)
+        stl_inspection_button.setToolTip(
+            "Inspect STL facet geometry and welded surface topology through the native "
+            "C++ OneFLOW_Geometry_CLI. The GUI presents the C++ JSON report and does "
+            "not implement mesh inspection in Python."
+        )
+        stl_inspection_button.clicked.connect(self._open_stl_inspection)
+        root.addWidget(stl_inspection_button)
 
         oblique_cut_button = QPushButton("Oblique-cut Cylinder STL to Gmsh...")
         oblique_cut_button.setMinimumHeight(64)
@@ -153,6 +217,35 @@ class MeshGenerationDialog(QDialog):
         layout_button.setToolTip("Edit structured mesh layouts and compile OneFLOW layout files.")
         layout_button.clicked.connect(self._open_mesh_layout)
         root.addWidget(layout_button)
+
+        tee_button = QPushButton("T-Junction (3-Port Internal Flow)...")
+        tee_button.setMinimumHeight(64)
+        tee_button.setToolTip(
+            "Generate the connected T-junction fluid volume with two main-pipe "
+            "inlets and one branch outlet, or the reverse split-flow condition."
+        )
+        tee_button.clicked.connect(self._open_pipe_tee_mesh)
+        root.addWidget(tee_button)
+
+        rectangular_duct_button = QPushButton("Straight Rectangular Duct (Four Routes)...")
+        rectangular_duct_button.setMinimumHeight(64)
+        rectangular_duct_button.setToolTip(
+            "Generate a straight rectangular internal-flow duct using OCC Native, "
+            "OCC to STL, independent Manual STL, or Generic Planar Cut, then hand "
+            "the selected route to Mesh-to-CFD Validation."
+        )
+        rectangular_duct_button.clicked.connect(self._open_rectangular_duct_mesh)
+        root.addWidget(rectangular_duct_button)
+
+        rectangular_diffuser_button = QPushButton("Rectangular Straight Diffuser (Four Routes)...")
+        rectangular_diffuser_button.setMinimumHeight(64)
+        rectangular_diffuser_button.setToolTip(
+            "Generate a variable-section rectangular straight diffuser using OCC Native, "
+            "OCC to STL, independent Manual STL, or an independent Generic Planar Cut source, "
+            "then continue into Mesh-to-CFD Validation."
+        )
+        rectangular_diffuser_button.clicked.connect(self._open_rectangular_straight_diffuser_mesh)
+        root.addWidget(rectangular_diffuser_button)
 
         stl_button = QPushButton("STL to Gmsh")
         stl_button.setMinimumHeight(64)
@@ -203,6 +296,15 @@ class MeshGenerationDialog(QDialog):
     def _open_generic_surface_cut(self) -> None:
         GenericSurfaceCutDialog(self._repository_root, self).exec()
 
+    def _open_stl_surface_remeshing(self) -> None:
+        StlSurfaceRemeshDialog(self._repository_root, self).exec()
+
+    def _open_stl_format_conversion(self) -> None:
+        StlFormatConversionDialog(self._repository_root, self).exec()
+
+    def _open_stl_inspection(self) -> None:
+        StlInspectionDialog(self._repository_root, self).exec()
+
     def _open_oblique_cylinder_cut(self) -> None:
         ObliqueCylinderCutDialog(self._repository_root, self).exec()
 
@@ -235,9 +337,35 @@ class MeshGenerationDialog(QDialog):
         )
         if not path:
             return
+        source_stl = Path(path)
+        geometry_manifest_path = source_stl.with_suffix(".geometry.json")
+        geometry_manifest = {}
+        if geometry_manifest_path.is_file():
+            try:
+                geometry_manifest = json.loads(
+                    geometry_manifest_path.read_text(encoding="utf-8")
+                )
+            except (OSError, json.JSONDecodeError):
+                geometry_manifest = {}
+        geometry = geometry_manifest.get("geometry")
+        geometry_source = None
+        if geometry == "pipe_tee_oecd_nea_vattenfall":
+            geometry_source, accepted = QInputDialog.getItem(
+                self,
+                "T-Junction STL Source",
+                "How was this circular-duct STL produced?",
+                ["manual_stl", "occ_to_stl"],
+                0,
+                False,
+            )
+            if not accepted:
+                return
+        elif geometry == "square_duct_pipe_tee":
+            geometry_source = "manual_stl"
         try:
             project = create_mesh_project_from_stl(
-                self._repository_root, Path(path)
+                self._repository_root, source_stl,
+                geometry_source=geometry_source,
             )
         except (OSError, ValueError, KeyError) as error:
             QMessageBox.warning(self, "Cannot import STL", str(error))
@@ -274,12 +402,108 @@ class MeshGenerationDialog(QDialog):
     def _open_stl_to_gmsh(self) -> None:
         StlToGmshDialog(self._repository_root, self).exec()
 
+    def _open_pipe_tee_mesh(self) -> None:
+        PipeTeeMeshDialog(self._repository_root, self).exec()
+
+    def _open_rectangular_duct_mesh(self) -> None:
+        RectangularDuctMeshDialog(self._repository_root, self).exec()
+
+    def _open_rectangular_straight_diffuser_mesh(self) -> None:
+        RectangularStraightDiffuserMeshDialog(self._repository_root, self).exec()
+
     def _open_mesh_validation(self) -> None:
         MeshValidationDialog(self._repository_root, parent=self).exec()
 
     def _open_mesh_knowledge(self) -> None:
         ContractDomainDialog(self._repository_root, "mesh", self).exec()
 
+
+
+class RegisteredMeshCaseDialog(QDialog):
+    """Configuration-driven view and runner for an incrementally implemented mesh case."""
+
+    def __init__(self, repository_root: Path, definition: dict, parent=None) -> None:
+        super().__init__(parent)
+        self._repository_root = Path(repository_root).resolve()
+        self._definition = definition
+        self._process = QProcess(self)
+        self.setWindowTitle(definition["title"])
+        self.resize(680, 520)
+        layout = QVBoxLayout(self)
+        heading = QLabel(definition["title"])
+        heading.setStyleSheet("font-size: 20px; font-weight: 650;")
+        layout.addWidget(heading)
+        description = QLabel(definition.get("description", ""))
+        description.setWordWrap(True)
+        layout.addWidget(description)
+        self.stage_view = QPlainTextEdit()
+        self.stage_view.setReadOnly(True)
+        self.stage_view.setObjectName("meshCaseStageStatus")
+        for stage in definition.get("stages", []):
+            status = stage.get("status", "NOT_IMPLEMENTED")
+            self.stage_view.appendPlainText(
+                f"{stage.get('label', stage['id'])}: {status}"
+                + (f" — {stage['note']}" if stage.get("note") else "")
+            )
+        layout.addWidget(self.stage_view, 1)
+        self.output_view = QPlainTextEdit()
+        self.output_view.setReadOnly(True)
+        self.output_view.setMaximumBlockCount(1000)
+        self.output_view.setObjectName("meshCaseExecutionOutput")
+        layout.addWidget(self.output_view)
+        self.generate_button = QPushButton("Generate STL")
+        geometry_stage = next(
+            (stage for stage in definition.get("stages", [])
+             if stage.get("id") == "stl" and stage.get("status") == "READY"),
+            None,
+        )
+        self.generate_button.setEnabled(bool(geometry_stage and definition.get("generator")))
+        self.generate_button.clicked.connect(self._generate_stl)
+        layout.addWidget(self.generate_button)
+        self._process.readyReadStandardOutput.connect(self._append_stdout)
+        self._process.readyReadStandardError.connect(self._append_stderr)
+        self._process.finished.connect(self._process_finished)
+
+    def _generate_stl(self) -> None:
+        _script, command_arguments, output = build_stage_generator_command(
+            self._definition, self._repository_root
+        )
+        output.parent.mkdir(parents=True, exist_ok=True)
+        self._generated_output = output
+        arguments = list(command_arguments)
+        self.generate_button.setEnabled(False)
+        self.output_view.appendPlainText(
+            "Command: " + format_command_arguments([sys.executable, *arguments])
+        )
+        self._process.start(sys.executable, arguments)
+
+    def _append_stdout(self) -> None:
+        self.output_view.appendPlainText(
+            bytes(self._process.readAllStandardOutput()).decode("utf-8", errors="replace")
+        )
+
+    def _append_stderr(self) -> None:
+        self.output_view.appendPlainText(
+            bytes(self._process.readAllStandardError()).decode("utf-8", errors="replace")
+        )
+
+    def _process_finished(self, exit_code: int, _exit_status) -> None:
+        output_exists = getattr(self, "_generated_output", None)
+        succeeded = exit_code == 0 and output_exists is not None and output_exists.is_file()
+        self.generate_button.setEnabled(True)
+        if succeeded:
+            for stage in self._definition.get("stages", []):
+                if stage.get("id") == "stl":
+                    stage["status"] = "PASS"
+            self.stage_view.setPlainText("\n".join(
+                f"{stage.get('label', stage['id'])}: {stage.get('status', 'NOT_IMPLEMENTED')}"
+                + (f" — {stage['note']}" if stage.get("note") else "")
+                for stage in self._definition.get("stages", [])
+            ))
+            self.output_view.appendPlainText(f"Generated STL: {output_exists}")
+        self.output_view.appendPlainText(
+            f"STL generation {'PASS' if succeeded else 'ERROR'} (exit code {exit_code})."
+        )
 
 class StlGeometryDialog(QDialog):
     """Generate deterministic STL assets from the built-in geometry library."""
@@ -566,6 +790,849 @@ class StlGeometryDialog(QDialog):
         StlToGmshDialog(self._repository_root, self, project=project).exec()
 
 
+class PipeTeeMeshDialog(QDialog):
+    """Generate a T-junction mesh using explicit geometry source and port assignment."""
+
+    def __init__(self, repository_root: Path, parent=None) -> None:
+        super().__init__(parent)
+        self._repository_root = repository_root.resolve()
+        self._process = QProcess(self)
+        self._process.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
+        self._process.readyReadStandardOutput.connect(self._read_output)
+        self._process.finished.connect(self._process_finished)
+        self._process.errorOccurred.connect(self._process_error)
+        self.setWindowTitle("T-Junction Internal-Flow Mesh")
+        self.resize(760, 620)
+
+        root = QVBoxLayout(self)
+        heading = QLabel("T-Junction - Three-Port Internal Flow")
+        heading.setStyleSheet("font-size: 22px; font-weight: 650;")
+        root.addWidget(heading)
+        description = QLabel(
+            "Generate the connected fluid volume of the orthogonal T-junction. "
+            "Choose geometry provenance independently from the port assignment. "
+            "All routes preserve main_left, main_right and branch as distinct ports."
+        )
+        description.setWordWrap(True)
+        root.addWidget(description)
+
+        form = QFormLayout()
+        self.geometry_variant_selector = QComboBox()
+        self.geometry_variant_selector.addItem("Circular duct", "circular_duct")
+        self.geometry_variant_selector.addItem("Square duct", "square_duct")
+        form.addRow("Geometry variant", self.geometry_variant_selector)
+        self.geometry_source = QComboBox()
+        form.addRow("Geometry source", self.geometry_source)
+        self.geometry_variant = QLabel("Circular duct")
+        self.geometry_variant.setObjectName("pipeTeeGeometryVariant")
+        form.addRow("Selected geometry", self.geometry_variant)
+        self.operating_mode = QComboBox()
+        self.operating_mode.addItem(
+            "Main-left + branch inlets -> main-right outlet",
+            "main_left_branch_inlets",
+        )
+        self.operating_mode.addItem(
+            "Two main-pipe inlets -> branch outlet", "main_inlets"
+        )
+        self.operating_mode.addItem(
+            "Branch inlet -> two main-pipe outlets", "branch_inlet"
+        )
+        form.addRow("Operating mode", self.operating_mode)
+        self.mesh_size = QLineEdit("0.03")
+        self._mesh_size_is_default = True
+        self.mesh_size.textEdited.connect(self._mark_custom_mesh_size)
+        form.addRow("Target mesh size (m)", self.mesh_size)
+        self.gmsh_path = QLineEdit(discover_gmsh() or "")
+        self.gmsh_path.setPlaceholderText("Auto-detected Gmsh executable")
+        form.addRow("Gmsh executable", self.gmsh_path)
+        self.case_directory = QLineEdit()
+        self._directory_is_default = True
+        self.case_directory.textEdited.connect(self._mark_custom_directory)
+        form.addRow("Output directory", self.case_directory)
+        root.addLayout(form)
+
+        self.mode_description = QLabel()
+        self.mode_description.setWordWrap(True)
+        self.mode_description.setStyleSheet("color: #475569;")
+        root.addWidget(self.mode_description)
+        root.addWidget(QLabel("Command Preview"))
+        self.command_view = QPlainTextEdit()
+        self.command_view.setReadOnly(True)
+        self.command_view.setMaximumHeight(100)
+        root.addWidget(self.command_view)
+
+        actions = QHBoxLayout()
+        self.copy_button = QPushButton("Copy Command")
+        self.copy_button.clicked.connect(self._copy_command)
+        actions.addWidget(self.copy_button)
+        actions.addStretch(1)
+        self.run_button = QPushButton("Generate T-Junction Mesh")
+        self.run_button.clicked.connect(self._run)
+        actions.addWidget(self.run_button)
+        self.validate_button = QPushButton("Mesh-to-CFD Validation...")
+        self.validate_button.setEnabled(False)
+        self.validate_button.setToolTip(
+            "Validate this generated mesh through CGNS conversion, OneFLOW ingestion "
+            "and a short CFD smoke test."
+        )
+        self.validate_button.clicked.connect(self._validate_generated_mesh)
+        actions.addWidget(self.validate_button)
+        root.addLayout(actions)
+
+        root.addWidget(QLabel("Execution Output"))
+        self.output_view = QPlainTextEdit()
+        self.output_view.setReadOnly(True)
+        root.addWidget(self.output_view, 1)
+        self.status_label = QLabel("Ready.")
+        self.status_label.setWordWrap(True)
+        root.addWidget(self.status_label)
+
+        self.geometry_variant_selector.currentIndexChanged.connect(self._variant_changed)
+        self.geometry_source.currentIndexChanged.connect(self._source_changed)
+        self.operating_mode.currentIndexChanged.connect(self._mode_changed)
+        self._variant_changed()
+        self.mesh_size.textChanged.connect(self._refresh_command)
+        self.gmsh_path.textChanged.connect(self._refresh_command)
+        self.case_directory.textChanged.connect(self._refresh_command)
+        self.case_directory.textChanged.connect(self._refresh_validation_button)
+        self._mode_changed()
+        self._refresh_validation_button()
+
+    def _default_case_directory(self) -> Path:
+        mode = str(self.operating_mode.currentData() or "main_left_branch_inlets")
+        source = str(self.geometry_source.currentData() or "occ_native")
+        variant = str(self.geometry_variant_selector.currentData() or "circular_duct")
+        return (
+            UserDataPaths.discover().mesh_generation
+            / "pipe_tee" / variant / source / "automatic_tetrahedra" / mode
+        )
+
+    def _mark_custom_directory(self, _value: str) -> None:
+        self._directory_is_default = False
+
+    def _mark_custom_mesh_size(self, _value: str) -> None:
+        self._mesh_size_is_default = False
+
+    def _variant_changed(self, *_args) -> None:
+        variant = str(self.geometry_variant_selector.currentData() or "circular_duct")
+        current_source = self.geometry_source.currentData()
+        self.geometry_source.blockSignals(True)
+        self.geometry_source.clear()
+        self.geometry_source.addItem("OCC Native", "occ_native")
+        self.geometry_source.addItem("OCC → STL", "occ_to_stl")
+        self.geometry_source.addItem("Manual STL", "manual_stl")
+        if variant == "circular_duct":
+            self.geometry_source.addItem("Generic Planar Cut", "generic_planar_cut")
+        index = self.geometry_source.findData(current_source)
+        self.geometry_source.setCurrentIndex(index if index >= 0 else 0)
+        self.geometry_source.blockSignals(False)
+        self._source_changed()
+
+    def _source_changed(self, *_args) -> None:
+        if self._directory_is_default:
+            self.case_directory.setText(str(self._default_case_directory()))
+        if self._mesh_size_is_default:
+            self.mesh_size.setText(
+                "0.75"
+            )
+        self._mode_changed()
+
+    def _mode_changed(self, *_args) -> None:
+        if self._directory_is_default:
+            self.case_directory.setText(str(self._default_case_directory()))
+        port_assignments = {
+            "main_left_branch_inlets": (
+                "Main left port: INLET  |  Main right port: OUTLET  |  "
+                "Vertical branch: INLET"
+            ),
+            "main_inlets": (
+                "Main left port: INLET  |  Main right port: INLET  |  "
+                "Vertical branch: OUTLET"
+            ),
+            "branch_inlet": (
+                "Main left port: OUTLET  |  Main right port: OUTLET  |  "
+                "Vertical branch: INLET"
+            ),
+        }
+        mode_text = port_assignments[str(self.operating_mode.currentData())]
+        source = str(self.geometry_source.currentData() or "occ_native")
+        variant = str(self.geometry_variant_selector.currentData() or "circular_duct")
+        source_details = {
+            ("circular_duct", "occ_native"): "Direct circular OCC Boolean geometry and volume meshing; no STL re-import.",
+            ("circular_duct", "occ_to_stl"): "Export the circular OCC surface to STL, then use the generic STL volume mesher.",
+            ("circular_duct", "manual_stl"): "Temporary alias of OCC to STL for this OECD/NEA–Vattenfall geometry only; other Manual STL implementations are unchanged.",
+            ("circular_duct", "generic_planar_cut"): "Independent source STL treated as blind input; the shared geometry-agnostic cutter reconstructs the three port planes before region-aware remeshing.",
+            ("square_duct", "occ_native"): "Boolean-union square-duct boxes and mesh the OCC fluid volume directly.",
+            ("square_duct", "occ_to_stl"): "Export the square OCC surface to STL, then use the generic STL volume mesher.",
+            ("square_duct", "manual_stl"): "Hand-authored planar-facet square-duct STL passed through the generic STL volume mesher.",
+        }
+        source_text = source_details[(variant, source)]
+        self.geometry_variant.setText("Circular duct" if variant == "circular_duct" else "Square duct")
+        self.mode_description.setText(
+            f"Route: {variant} / {source} / automatic_tetrahedra\n"
+            + source_text + "\n" + mode_text
+        )
+        self._refresh_command()
+        self._refresh_validation_button()
+
+    def _case_id(self) -> str:
+        variant = str(self.geometry_variant_selector.currentData())
+        source = str(self.geometry_source.currentData())
+        return {
+            ("circular_duct", "occ_native"): "stl_to_gmsh_pipe_tee_circular_duct_occ_native",
+            ("circular_duct", "occ_to_stl"): "stl_to_gmsh_pipe_tee_circular_duct_occ_to_stl",
+            ("circular_duct", "manual_stl"): "stl_to_gmsh_pipe_tee_circular_duct_manual_stl",
+            ("circular_duct", "generic_planar_cut"): "stl_to_gmsh_pipe_tee_circular_duct_generic_planar_cut",
+            ("square_duct", "manual_stl"): "stl_to_gmsh_pipe_tee_square_duct",
+            ("square_duct", "occ_native"): "stl_to_gmsh_pipe_tee_square_duct_occ_native",
+            ("square_duct", "occ_to_stl"): "stl_to_gmsh_pipe_tee_square_duct_occ_to_stl",
+        }[(variant, source)]
+
+    def _generated_mesh_path(self) -> Path:
+        mesh_name = (
+            "square_tee.msh"
+            if self.geometry_variant_selector.currentData() == "square_duct"
+            else "circular_tee.msh"
+        )
+        return Path(self.case_directory.text()).expanduser() / "results" / mesh_name
+
+    def _refresh_validation_button(self) -> None:
+        self.validate_button.setEnabled(
+            self._process.state() == QProcess.ProcessState.NotRunning
+            and self._generated_mesh_path().is_file()
+        )
+
+    def _validate_generated_mesh(self) -> None:
+        mesh = self._generated_mesh_path()
+        if not mesh.is_file():
+            QMessageBox.warning(self, "Mesh file not found", f"Generate the mesh first: {mesh}")
+            self._refresh_validation_button()
+            return
+        from .mesh_validation import mesh_validation_workspace
+        from .mesh_validation_dialog import MeshValidationDialog
+
+        mode = str(self.operating_mode.currentData())
+        case_id = self._case_id()
+        stage_root = mesh_validation_workspace(self._repository_root, case_id, mode)
+        dialog = MeshValidationDialog(
+            self._repository_root,
+            mesh_file=mesh,
+            project_directory=Path(self.case_directory.text()).expanduser(),
+            mesh_case_id=case_id,
+            operating_mode=mode,
+            stage_root=stage_root,
+            parent=self,
+        )
+        dialog.exec()
+
+    def _arguments(self) -> list[str]:
+        try:
+            size = float(self.mesh_size.text().strip())
+        except ValueError as error:
+            raise ValueError("Target mesh size must be a positive number.") from error
+        if not math.isfinite(size) or size <= 0:
+            raise ValueError("Target mesh size must be positive and finite.")
+        gmsh = self.gmsh_path.text().strip()
+        if not gmsh:
+            raise ValueError("Gmsh executable was not found. Select it explicitly.")
+        directory = self.case_directory.text().strip()
+        if not directory:
+            raise ValueError("Choose an output directory.")
+        source = str(self.geometry_source.currentData() or "occ_native")
+        variant = str(self.geometry_variant_selector.currentData())
+        scripts = {
+            ("circular_duct", "occ_native"): (
+                "grid/stl_to_gmsh/3d/pipe_tee/circular_duct/"
+                "automatic_tetrahedra/occ_native/run_case.py"
+            ),
+            ("circular_duct", "occ_to_stl"): (
+                "grid/stl_to_gmsh/3d/pipe_tee/circular_duct/"
+                "automatic_tetrahedra/occ_to_stl/run_case.py"
+            ),
+            ("circular_duct", "manual_stl"): (
+                "grid/stl_to_gmsh/3d/pipe_tee/circular_duct/"
+                "automatic_tetrahedra/manual_stl/run_case.py"
+            ),
+            ("circular_duct", "generic_planar_cut"): (
+                "grid/stl_to_gmsh/3d/pipe_tee/circular_duct/"
+                "automatic_tetrahedra/generic_planar_cut/run_case.py"
+            ),
+            ("square_duct", "manual_stl"): (
+                "grid/stl_to_gmsh/3d/pipe_tee/square_duct/"
+                "automatic_tetrahedra/run_square_tee_case.py"
+            ),
+            ("square_duct", "occ_native"): (
+                "grid/stl_to_gmsh/3d/pipe_tee/square_duct/"
+                "automatic_tetrahedra/run_square_tee_occ_case.py"
+            ),
+            ("square_duct", "occ_to_stl"): (
+                "grid/stl_to_gmsh/3d/pipe_tee/square_duct/"
+                "automatic_tetrahedra/run_square_tee_occ_to_stl_case.py"
+            ),
+        }
+        script = self._repository_root / scripts[(variant, source)]
+        args = [
+            str(script), "--case-directory", str(Path(directory).expanduser()),
+            "--gmsh", gmsh, "--mesh-size", self.mesh_size.text().strip(),
+            "--operating-mode", str(self.operating_mode.currentData()),
+        ]
+        if (variant, source) == ("square_duct", "occ_native"):
+            args.extend(["--meshing-route", "direct_occ"])
+        return args
+
+    def _refresh_command(self, *_args) -> None:
+        try:
+            args = [sys.executable, *self._arguments()]
+            command = format_command_arguments(args)
+            self.command_view.setPlainText(command)
+            self.run_button.setEnabled(self._process.state() == QProcess.ProcessState.NotRunning)
+            self.status_label.setText("Command is valid.")
+        except (OSError, ValueError) as error:
+            self.command_view.setPlainText(f"Command cannot be prepared:\n{error}")
+            self.run_button.setEnabled(False)
+            self.status_label.setText("Check the mesh-generation settings.")
+
+    def _copy_command(self) -> None:
+        if self.run_button.isEnabled():
+            from PySide6.QtWidgets import QApplication
+            QApplication.clipboard().setText(self.command_view.toPlainText())
+            self.status_label.setText("Command copied to clipboard.")
+
+    def _run(self) -> None:
+        try:
+            args = self._arguments()
+            Path(self.case_directory.text()).expanduser().mkdir(parents=True, exist_ok=True)
+        except (OSError, ValueError) as error:
+            QMessageBox.warning(self, "Cannot generate T-junction mesh", str(error))
+            return
+        self.output_view.clear()
+        self.output_view.appendPlainText(f"Working directory: {self._repository_root}")
+        self.output_view.appendPlainText(f"Command: {self.command_view.toPlainText()}")
+        self._process.setWorkingDirectory(str(self._repository_root))
+        self.run_button.setEnabled(False)
+        self.validate_button.setEnabled(False)
+        for control in (
+            self.geometry_variant_selector, self.geometry_source, self.operating_mode,
+            self.mesh_size, self.gmsh_path, self.case_directory,
+        ):
+            control.setEnabled(False)
+        self.status_label.setText("Generating T-junction volume mesh...")
+        self._process.start(sys.executable, args)
+
+    def _read_output(self) -> None:
+        data = bytes(self._process.readAllStandardOutput()).decode("utf-8", errors="replace")
+        if data:
+            self.output_view.appendPlainText(data.rstrip())
+
+    def _process_finished(self, exit_code: int, _exit_status) -> None:
+        self._read_output()
+        for control in (
+            self.geometry_variant_selector, self.geometry_source, self.operating_mode,
+            self.mesh_size, self.gmsh_path, self.case_directory,
+        ):
+            control.setEnabled(True)
+        self.run_button.setEnabled(True)
+        if exit_code == 0:
+            mesh = self._generated_mesh_path()
+            self.status_label.setText(f"Mesh generated successfully: {mesh}")
+            self._refresh_validation_button()
+        else:
+            self.status_label.setText(f"Mesh generation failed (exit code {exit_code}). See execution output.")
+        self._refresh_command()
+
+    def _process_error(self, _error) -> None:
+        self._read_output()
+        for control in (
+            self.geometry_variant_selector, self.geometry_source, self.operating_mode,
+            self.mesh_size, self.gmsh_path, self.case_directory,
+        ):
+            control.setEnabled(True)
+        self.run_button.setEnabled(True)
+        self._refresh_validation_button()
+        self.status_label.setText("T-junction mesh process error. See execution output.")
+
+    def closeEvent(self, event) -> None:
+        if self._process.state() != QProcess.ProcessState.NotRunning:
+            QMessageBox.information(
+                self, "Mesh generation is running",
+                "Wait for T-junction mesh generation to finish before closing this page.",
+            )
+            event.ignore()
+            return
+        event.accept()
+
+
+
+class RectangularDuctMeshDialog(QDialog):
+    """Generate a straight rectangular duct using one of four independent routes."""
+
+    ROUTES = (
+        ("OCC Native", "occ_native"),
+        ("OCC → STL", "occ_to_stl"),
+        ("Manual STL", "manual_stl"),
+        ("Generic Planar Cut", "generic_planar_cut"),
+    )
+
+    def __init__(self, repository_root: Path, parent=None) -> None:
+        super().__init__(parent)
+        self._repository_root = Path(repository_root).resolve()
+        self._process = QProcess(self)
+        self._process.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
+        self._process.readyReadStandardOutput.connect(self._read_output)
+        self._process.finished.connect(self._process_finished)
+        self._process.errorOccurred.connect(self._process_error)
+        self.setWindowTitle("Straight Rectangular Duct — Four Mesh Routes")
+        self.resize(820, 650)
+        root = QVBoxLayout(self)
+        heading = QLabel("Straight Rectangular Duct")
+        heading.setStyleSheet("font-size: 22px; font-weight: 650;")
+        root.addWidget(heading)
+        description = QLabel(
+            "All four routes use the same 4.0 m × 1.0 m × 0.8 m internal-flow "
+            "duct and the same wall/inflow/outflow/fluid_domain contract. "
+            "Generic Planar Cut is a blind-input surface operation on the "
+            "independent Manual STL, not a separate geometry source."
+        )
+        description.setWordWrap(True)
+        root.addWidget(description)
+        form = QFormLayout()
+        self.route = QComboBox()
+        for title, route_id in self.ROUTES:
+            self.route.addItem(title, route_id)
+        form.addRow("Geometry / surface route", self.route)
+        self.mesh_size = QLineEdit("0.4")
+        form.addRow("Target mesh size (m)", self.mesh_size)
+        self.gmsh_path = QLineEdit(discover_gmsh() or "")
+        self.gmsh_path.setPlaceholderText("Auto-detected Gmsh executable")
+        form.addRow("Gmsh executable", self.gmsh_path)
+        self.case_directory = QLineEdit()
+        form.addRow("Output directory", self.case_directory)
+        root.addLayout(form)
+        self.route_description = QLabel()
+        self.route_description.setWordWrap(True)
+        root.addWidget(self.route_description)
+        root.addWidget(QLabel("Command Preview"))
+        self.command_view = QPlainTextEdit()
+        self.command_view.setReadOnly(True)
+        self.command_view.setMaximumHeight(100)
+        root.addWidget(self.command_view)
+        self.output_view = QPlainTextEdit()
+        self.output_view.setReadOnly(True)
+        self.output_view.setMaximumBlockCount(1500)
+        root.addWidget(self.output_view, 1)
+        actions = QHBoxLayout()
+        self.copy_button = QPushButton("Copy Command")
+        self.copy_button.clicked.connect(self._copy_command)
+        actions.addWidget(self.copy_button)
+        actions.addStretch(1)
+        self.run_button = QPushButton("Generate Volume Mesh")
+        self.run_button.clicked.connect(self._run)
+        actions.addWidget(self.run_button)
+        self.validate_button = QPushButton("Mesh-to-CFD Validation...")
+        self.validate_button.setEnabled(False)
+        self.validate_button.clicked.connect(self._validate)
+        actions.addWidget(self.validate_button)
+        close = QPushButton("Close")
+        close.clicked.connect(self.accept)
+        actions.addWidget(close)
+        root.addLayout(actions)
+        self.route.currentIndexChanged.connect(self._route_changed)
+        self.mesh_size.textChanged.connect(self._refresh_command)
+        self.gmsh_path.textChanged.connect(self._refresh_command)
+        self.case_directory.textChanged.connect(self._refresh_command)
+        self._route_changed()
+
+    def _route_changed(self, *_args) -> None:
+        route = str(self.route.currentData())
+        descriptions = {
+            "occ_native": "Build an OpenCASCADE box solid and mesh its volume directly; no STL intermediary.",
+            "occ_to_stl": "Mesh the OCC boundary, export named-region STL patches, then remesh the enclosed volume.",
+            "manual_stl": "Generate an independent closed polygonal sweep with the shared swept-surface kernel, then mesh the volume.",
+            "generic_planar_cut": "Generate the independent Manual STL, cut it as blind input with two transverse planes, then mesh the cut shell.",
+        }
+        self.route_description.setText(descriptions[route])
+        default = UserDataPaths.discover().mesh_generation / "rectangular_duct" / route
+        current = Path(self.case_directory.text()).expanduser() if self.case_directory.text().strip() else None
+        if current is None or current.parent.name == "rectangular_duct":
+            self.case_directory.setText(str(default))
+        self.validate_button.setEnabled(
+            self._process.state() == QProcess.ProcessState.NotRunning
+            and self._generated_mesh_path().is_file()
+        )
+        self._refresh_command()
+
+    def _case_id(self) -> str:
+        return "stl_to_gmsh_rectangular_duct_" + str(self.route.currentData())
+
+    def _generated_mesh_path(self) -> Path:
+        return Path(self.case_directory.text()).expanduser() / "results" / "rectangular_duct.msh"
+
+    def _arguments(self) -> list[str]:
+        try:
+            size = float(self.mesh_size.text().strip())
+        except ValueError as error:
+            raise ValueError("Target mesh size must be a positive number.") from error
+        if not math.isfinite(size) or size <= 0:
+            raise ValueError("Target mesh size must be positive and finite.")
+        gmsh = self.gmsh_path.text().strip()
+        if not gmsh:
+            raise ValueError("Gmsh executable was not found. Select it explicitly.")
+        directory = self.case_directory.text().strip()
+        if not directory:
+            raise ValueError("Choose an output directory.")
+        route = str(self.route.currentData())
+        script = (
+            self._repository_root / "grid/stl_to_gmsh/3d/straight_duct/rectangular_duct"
+            / route / "automatic_tetrahedra" / "run_case.py"
+        )
+        if not script.is_file():
+            raise FileNotFoundError(f"Rectangular duct route runner is missing: {script}")
+        return [
+            str(script), "--case-directory", str(Path(directory).expanduser()),
+            "--gmsh", gmsh, "--mesh-size", f"{size:.12g}",
+        ]
+
+    def _refresh_command(self, *_args) -> None:
+        try:
+            args = [sys.executable, *self._arguments()]
+            command = format_command_arguments(args)
+            self.command_view.setPlainText(command)
+            self.run_button.setEnabled(self._process.state() == QProcess.ProcessState.NotRunning)
+        except (OSError, ValueError) as error:
+            self.command_view.setPlainText(f"Command cannot be prepared:\n{error}")
+            self.run_button.setEnabled(False)
+
+    def _copy_command(self) -> None:
+        if self.run_button.isEnabled():
+            from PySide6.QtWidgets import QApplication
+            QApplication.clipboard().setText(self.command_view.toPlainText())
+
+    def _run(self) -> None:
+        try:
+            arguments = self._arguments()
+            Path(self.case_directory.text()).expanduser().mkdir(parents=True, exist_ok=True)
+        except (OSError, ValueError) as error:
+            QMessageBox.warning(self, "Cannot generate rectangular duct mesh", str(error))
+            return
+        self.output_view.clear()
+        self.output_view.appendPlainText("Working directory: " + str(self._repository_root))
+        self.output_view.appendPlainText("Command: " + self.command_view.toPlainText())
+        self._process.setWorkingDirectory(str(self._repository_root))
+        self.run_button.setEnabled(False)
+        self.validate_button.setEnabled(False)
+        for widget in (self.route, self.mesh_size, self.gmsh_path, self.case_directory):
+            widget.setEnabled(False)
+        self._process.start(sys.executable, arguments)
+
+    def _read_output(self) -> None:
+        data = bytes(self._process.readAllStandardOutput()).decode("utf-8", errors="replace")
+        if data:
+            self.output_view.appendPlainText(data.rstrip())
+
+    def _process_finished(self, exit_code: int, _exit_status) -> None:
+        self._read_output()
+        for widget in (self.route, self.mesh_size, self.gmsh_path, self.case_directory):
+            widget.setEnabled(True)
+        self.run_button.setEnabled(True)
+        self.validate_button.setEnabled(exit_code == 0 and self._generated_mesh_path().is_file())
+        self.output_view.appendPlainText(
+            f"Rectangular duct mesh {'PASS' if self.validate_button.isEnabled() else 'FAILED'} (exit code {exit_code})."
+        )
+        self._refresh_command()
+
+    def _process_error(self, _error) -> None:
+        self._read_output()
+        for widget in (self.route, self.mesh_size, self.gmsh_path, self.case_directory):
+            widget.setEnabled(True)
+        self.run_button.setEnabled(True)
+        self.validate_button.setEnabled(self._generated_mesh_path().is_file())
+        self._refresh_command()
+
+    def _validate(self) -> None:
+        mesh = self._generated_mesh_path()
+        if not mesh.is_file():
+            QMessageBox.warning(self, "Mesh file not found", f"Generate the mesh first: {mesh}")
+            self.validate_button.setEnabled(False)
+            return
+        from .mesh_validation import mesh_validation_workspace
+        from .mesh_validation_dialog import MeshValidationDialog
+        case_id = self._case_id()
+        stage_root = mesh_validation_workspace(self._repository_root, case_id)
+        MeshValidationDialog(
+            self._repository_root, mesh_file=mesh,
+            project_directory=Path(self.case_directory.text()).expanduser(),
+            mesh_case_id=case_id, stage_root=stage_root, parent=self,
+        ).exec()
+
+    def closeEvent(self, event) -> None:
+        if self._process.state() != QProcess.ProcessState.NotRunning:
+            QMessageBox.information(
+                self, "Mesh generation is running",
+                "Wait for rectangular duct mesh generation to finish before closing this page.",
+            )
+            event.ignore()
+            return
+        event.accept()
+
+
+
+class RectangularStraightDiffuserMeshDialog(QDialog):
+    """Generate a parameterized rectangular straight diffuser with four independent routes."""
+
+    ROUTES = (
+        ("OCC Native", "occ_native"),
+        ("OCC → STL", "occ_to_stl"),
+        ("Manual STL", "manual_stl"),
+        ("Generic Planar Cut", "generic_planar_cut"),
+    )
+    CONFIGS = (
+        ("Generic linear profile", "generic.json", 0.005),
+        ("Cherry et al. (2008), Diffuser 1 (provisional)", "cherry_2008_diffuser_1.json", 0.0025),
+    )
+
+    def __init__(self, repository_root: Path, parent=None) -> None:
+        super().__init__(parent)
+        self._repository_root = Path(repository_root).resolve()
+        self._process = QProcess(self)
+        self._process.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
+        self._process.readyReadStandardOutput.connect(self._read_output)
+        self._process.finished.connect(self._process_finished)
+        self._process.errorOccurred.connect(self._process_error)
+        self.setWindowTitle("Rectangular Straight Diffuser — Four Mesh Routes")
+        self.resize(860, 700)
+        root = QVBoxLayout(self)
+        heading = QLabel("Rectangular Straight Diffuser")
+        heading.setStyleSheet("font-size: 22px; font-weight: 650;")
+        root.addWidget(heading)
+        description = QLabel(
+            "The same station-based rectangular profile drives all four routes. "
+            "Width and height vary independently along a straight axis. The Cherry et al. "
+            "configuration is a provisional dimensional interpretation, not a validated "
+            "experimental reconstruction."
+        )
+        description.setWordWrap(True)
+        root.addWidget(description)
+
+        form = QFormLayout()
+        self.config = QComboBox()
+        for label, filename, _size in self.CONFIGS:
+            self.config.addItem(label, filename)
+        form.addRow("Geometry profile", self.config)
+        self.route = QComboBox()
+        for label, route_id in self.ROUTES:
+            self.route.addItem(label, route_id)
+        form.addRow("Geometry / surface route", self.route)
+        self.mesh_size = QLineEdit("0.005")
+        form.addRow("Target mesh size (m)", self.mesh_size)
+        self.gmsh_path = QLineEdit(discover_gmsh() or "")
+        self.gmsh_path.setPlaceholderText("Auto-detected Gmsh executable")
+        form.addRow("Gmsh executable", self.gmsh_path)
+        self.case_directory = QLineEdit()
+        form.addRow("Output directory", self.case_directory)
+        root.addLayout(form)
+
+        self.route_description = QLabel()
+        self.route_description.setWordWrap(True)
+        root.addWidget(self.route_description)
+        root.addWidget(QLabel("Command Preview"))
+        self.command_view = QPlainTextEdit()
+        self.command_view.setReadOnly(True)
+        self.command_view.setMaximumHeight(110)
+        root.addWidget(self.command_view)
+        self.output_view = QPlainTextEdit()
+        self.output_view.setReadOnly(True)
+        self.output_view.setMaximumBlockCount(1500)
+        root.addWidget(self.output_view, 1)
+
+        actions = QHBoxLayout()
+        self.copy_button = QPushButton("Copy Command")
+        self.copy_button.clicked.connect(self._copy_command)
+        actions.addWidget(self.copy_button)
+        actions.addStretch(1)
+        self.run_button = QPushButton("Generate Volume Mesh")
+        self.run_button.clicked.connect(self._run)
+        actions.addWidget(self.run_button)
+        self.validate_button = QPushButton("Mesh-to-CFD Validation...")
+        self.validate_button.setEnabled(False)
+        self.validate_button.clicked.connect(self._validate)
+        actions.addWidget(self.validate_button)
+        close = QPushButton("Close")
+        close.clicked.connect(self.accept)
+        actions.addWidget(close)
+        root.addLayout(actions)
+
+        self.config.currentIndexChanged.connect(self._config_changed)
+        self.route.currentIndexChanged.connect(self._route_changed)
+        self.mesh_size.textChanged.connect(self._refresh_command)
+        self.gmsh_path.textChanged.connect(self._refresh_command)
+        self.case_directory.textChanged.connect(self._refresh_command)
+        self._config_changed()
+
+    def _config_path(self) -> Path:
+        return (
+            self._repository_root
+            / "grid/stl_to_gmsh/3d/variable_section_duct/rectangular_straight_diffuser"
+            / "geometry/configs" / str(self.config.currentData())
+        )
+
+    def _case_id(self) -> str:
+        return "stl_to_gmsh_rectangular_straight_diffuser_" + str(self.route.currentData())
+
+    def _generated_mesh_path(self) -> Path:
+        return Path(self.case_directory.text()).expanduser() / "results" / "rectangular_straight_diffuser.msh"
+
+    def _config_changed(self, *_args) -> None:
+        index = self.config.currentIndex()
+        _label, filename, default_size = self.CONFIGS[index]
+        self.mesh_size.setText(str(default_size))
+        route = str(self.route.currentData())
+        default = (
+            UserDataPaths.discover().mesh_generation
+            / "rectangular_straight_diffuser"
+            / Path(filename).stem
+            / route
+        )
+        current = Path(self.case_directory.text()).expanduser() if self.case_directory.text().strip() else None
+        if current is None or "rectangular_straight_diffuser" in current.parts:
+            self.case_directory.setText(str(default))
+        self._route_changed()
+
+    def _route_changed(self, *_args) -> None:
+        route = str(self.route.currentData())
+        descriptions = {
+            "occ_native": "Construct the configured rectangular sections as an OCC loft and mesh the volume directly; no STL intermediary.",
+            "occ_to_stl": "Build the same OCC solid, export its named wall/inflow/outflow surface regions, then remesh the closed STL.",
+            "manual_stl": "Generate a separate parameterized polygonal shell without OCC, preserving four wall patches and two terminal patches.",
+            "generic_planar_cut": "Generate a fresh untrimmed source in this route's own directory and apply the public blind-input two-plane cutter; no Manual STL output is reused.",
+        }
+        self.route_description.setText(descriptions[route])
+        default = (
+            UserDataPaths.discover().mesh_generation
+            / "rectangular_straight_diffuser"
+            / Path(str(self.config.currentData())).stem
+            / route
+        )
+        current = Path(self.case_directory.text()).expanduser() if self.case_directory.text().strip() else None
+        if current is None or "rectangular_straight_diffuser" in current.parts:
+            self.case_directory.setText(str(default))
+        self.validate_button.setEnabled(
+            self._process.state() == QProcess.ProcessState.NotRunning
+            and self._generated_mesh_path().is_file()
+        )
+        self._refresh_command()
+
+    def _arguments(self) -> list[str]:
+        try:
+            size = float(self.mesh_size.text().strip())
+        except ValueError as error:
+            raise ValueError("Target mesh size must be a positive number.") from error
+        if not math.isfinite(size) or size <= 0:
+            raise ValueError("Target mesh size must be positive and finite.")
+        gmsh = self.gmsh_path.text().strip()
+        if not gmsh:
+            raise ValueError("Gmsh executable was not found. Select it explicitly.")
+        directory = self.case_directory.text().strip()
+        if not directory:
+            raise ValueError("Choose an output directory.")
+        route = str(self.route.currentData())
+        script = (
+            self._repository_root
+            / "grid/stl_to_gmsh/3d/variable_section_duct/rectangular_straight_diffuser"
+            / route / "automatic_tetrahedra" / "run_case.py"
+        )
+        if not script.is_file():
+            raise FileNotFoundError(f"Rectangular straight diffuser route runner is missing: {script}")
+        return [
+            str(script), "--case-directory", str(Path(directory).expanduser()),
+            "--gmsh", gmsh, "--config", str(self._config_path()),
+            "--mesh-size", f"{size:.12g}",
+        ]
+
+    def _refresh_command(self, *_args) -> None:
+        try:
+            args = [sys.executable, *self._arguments()]
+            command = format_command_arguments(args)
+            self.command_view.setPlainText(command)
+            self.run_button.setEnabled(self._process.state() == QProcess.ProcessState.NotRunning)
+        except (OSError, ValueError) as error:
+            self.command_view.setPlainText(f"Command cannot be prepared:\n{error}")
+            self.run_button.setEnabled(False)
+
+    def _copy_command(self) -> None:
+        if self.run_button.isEnabled():
+            from PySide6.QtWidgets import QApplication
+            QApplication.clipboard().setText(self.command_view.toPlainText())
+
+    def _run(self) -> None:
+        try:
+            arguments = self._arguments()
+            Path(self.case_directory.text()).expanduser().mkdir(parents=True, exist_ok=True)
+        except (OSError, ValueError) as error:
+            QMessageBox.warning(self, "Cannot generate rectangular diffuser mesh", str(error))
+            return
+        self.output_view.clear()
+        self.output_view.appendPlainText("Working directory: " + str(self._repository_root))
+        self.output_view.appendPlainText("Command: " + self.command_view.toPlainText())
+        self._process.setWorkingDirectory(str(self._repository_root))
+        self.run_button.setEnabled(False)
+        self.validate_button.setEnabled(False)
+        for widget in (self.config, self.route, self.mesh_size, self.gmsh_path, self.case_directory):
+            widget.setEnabled(False)
+        self._process.start(sys.executable, arguments)
+
+    def _read_output(self) -> None:
+        data = bytes(self._process.readAllStandardOutput()).decode("utf-8", errors="replace")
+        if data:
+            self.output_view.appendPlainText(data.rstrip())
+
+    def _process_finished(self, exit_code: int, _exit_status) -> None:
+        self._read_output()
+        for widget in (self.config, self.route, self.mesh_size, self.gmsh_path, self.case_directory):
+            widget.setEnabled(True)
+        self.run_button.setEnabled(True)
+        self.validate_button.setEnabled(
+            exit_code == 0 and self._generated_mesh_path().is_file()
+        )
+        self.output_view.appendPlainText(
+            f"Rectangular straight diffuser mesh {'PASS' if self.validate_button.isEnabled() else 'FAILED'} (exit code {exit_code})."
+        )
+        self._refresh_command()
+
+    def _process_error(self, _error) -> None:
+        self._read_output()
+        for widget in (self.config, self.route, self.mesh_size, self.gmsh_path, self.case_directory):
+            widget.setEnabled(True)
+        self.run_button.setEnabled(True)
+        self.validate_button.setEnabled(self._generated_mesh_path().is_file())
+        self._refresh_command()
+
+    def _validate(self) -> None:
+        mesh = self._generated_mesh_path()
+        if not mesh.is_file():
+            QMessageBox.warning(self, "Mesh file not found", f"Generate the mesh first: {mesh}")
+            self.validate_button.setEnabled(False)
+            return
+        from .mesh_validation import mesh_validation_workspace
+        from .mesh_validation_dialog import MeshValidationDialog
+        case_id = self._case_id()
+        stage_root = mesh_validation_workspace(self._repository_root, case_id)
+        MeshValidationDialog(
+            self._repository_root, mesh_file=mesh,
+            project_directory=Path(self.case_directory.text()).expanduser(),
+            mesh_case_id=case_id, stage_root=stage_root, parent=self,
+        ).exec()
+
+    def closeEvent(self, event) -> None:
+        if self._process.state() != QProcess.ProcessState.NotRunning:
+            QMessageBox.information(
+                self, "Mesh generation is running",
+                "Wait for rectangular straight diffuser mesh generation to finish before closing this page.",
+            )
+            event.ignore()
+            return
+        event.accept()
+
+
 class StlToGmshDialog(QDialog):
     """Configure, preview and execute the direct closed-STL volume mesher."""
 
@@ -598,6 +1665,12 @@ class StlToGmshDialog(QDialog):
         )
         description.setWordWrap(True)
         root.addWidget(description)
+
+        self.reconstruction_info = QLabel()
+        self.reconstruction_info.setObjectName("stlReconstructionMethodInfo")
+        self.reconstruction_info.setWordWrap(True)
+        root.addWidget(self.reconstruction_info)
+
         if project:
             project_label = QLabel(
                 f"Project: {project['name']}  |  Directory: {project['directory']}"
@@ -618,11 +1691,35 @@ class StlToGmshDialog(QDialog):
         self.geometry_preset.addItem("6:1 Prolate Spheroid STL", "prolate_spheroid")
         self.geometry_preset.addItem("Internal-flow cylinder STL", "cylinder_internal_flow")
         self.geometry_preset.addItem("90-Degree Pipe Bend STL", "pipe_bend_90_degree")
+        self.geometry_preset.addItem("OECD/NEA–Vattenfall T-Junction STL", "pipe_tee_oecd_nea_vattenfall")
+        self._mesh_stage_cases = {
+            case["id"]: case
+            for case in discover_mesh_stage_cases(self._repository_root)
+            if case.get("generator")
+            and any(
+                stage.get("id") == "stl" and stage.get("status") == "READY"
+                for stage in case.get("stages", [])
+            )
+        }
+        for case_id, stage_case in self._mesh_stage_cases.items():
+            self.geometry_preset.addItem(f"{stage_case['title']} STL", case_id)
         self.geometry_preset.addItem("Closed STL shell (genus zero)", "closed_shell")
         self.geometry_preset.setToolTip(
             "Selects a bundled or generated geometry, its STL input, validation Case and default output location."
         )
         form.addRow("Geometry preset", self.geometry_preset)
+        self.pipe_tee_mode = QComboBox()
+        self.pipe_tee_mode.addItem(
+            "Main-left + branch inlets → main-right outlet", "main_left_branch_inlets"
+        )
+        self.pipe_tee_mode.addItem("Two main-pipe inlets → branch outlet", "main_inlets")
+        self.pipe_tee_mode.addItem("Branch inlet → two main-pipe outlets", "branch_inlet")
+        self.pipe_tee_mode.setToolTip(
+            "Each port keeps a stable identity: main_left, main_right and branch. "
+            "Choose which ports are inlets and which are outlets."
+        )
+        self.pipe_tee_mode.setVisible(False)
+        form.addRow("T-junction operating mode", self.pipe_tee_mode)
 
         stl_row = QHBoxLayout()
         self.stl_path = QLineEdit()
@@ -692,6 +1789,16 @@ class StlToGmshDialog(QDialog):
         groups_row.addWidget(QLabel("Volume"))
         groups_row.addWidget(self.volume_name)
         advanced_form.addRow("Physical Groups", groups_row)
+        self.region_surface_topology = QComboBox()
+        self.region_surface_topology.setObjectName("regionSurfaceTopology")
+        self.region_surface_topology.addItem("Gmsh reparameterize surfaces (default)", "reparametrize")
+        self.region_surface_topology.addItem("Preserve imported discrete patches", "preserve")
+        self.region_surface_topology.setToolTip(
+            "Applies to STL inputs with a checksum-verified region manifest. "
+            "Reparameterize reconstructs Gmsh surface geometry before volume meshing; "
+            "Preserve keeps imported discrete patches when reparameterization is unsuitable."
+        )
+        advanced_form.addRow("Region surface topology", self.region_surface_topology)
         self.advanced_settings.setVisible(False)
         root.addWidget(self.advanced_settings)
         advanced_toggle.toggled.connect(self.advanced_settings.setVisible)
@@ -734,6 +1841,15 @@ class StlToGmshDialog(QDialog):
         self.output_view.setReadOnly(True)
         self.output_view.setMinimumHeight(140)
         root.addWidget(self.output_view, 1)
+        root.addWidget(QLabel("Mesh report and Physical Surface counts"))
+        self.mesh_report_view = QPlainTextEdit()
+        self.mesh_report_view.setObjectName("stlMeshReportSummary")
+        self.mesh_report_view.setReadOnly(True)
+        self.mesh_report_view.setMaximumHeight(130)
+        self.mesh_report_view.setPlaceholderText(
+            "After generation, stage results and per-region element counts will appear here."
+        )
+        root.addWidget(self.mesh_report_view)
 
         self.status_label = QLabel("Ready. Generated files are written outside the repository.")
         self.status_label.setWordWrap(True)
@@ -765,6 +1881,25 @@ class StlToGmshDialog(QDialog):
                 self.geometry_preset.setEnabled(False)
                 self.boundary_name.setEnabled(False)
                 self.volume_name.setEnabled(False)
+            elif project.get("geometry") == "pipe_tee_oecd_nea_vattenfall":
+                self._mesh_case_id = "stl_to_gmsh_pipe_tee_oecd_nea_vattenfall_occ_to_stl"
+                self.geometry_preset.setCurrentIndex(
+                    self.geometry_preset.findData("pipe_tee_oecd_nea_vattenfall")
+                )
+                self.geometry_preset.setEnabled(False)
+                self.boundary_name.setEnabled(False)
+                self.volume_name.setEnabled(False)
+                try:
+                    tee_metadata = json.loads(
+                        Path(project["stl_path"]).with_suffix(".geometry.json").read_text(encoding="utf-8")
+                    )
+                    mode_index = self.pipe_tee_mode.findData(
+                        str(tee_metadata.get("operating_mode", "main_inlets"))
+                    )
+                    if mode_index >= 0:
+                        self.pipe_tee_mode.setCurrentIndex(mode_index)
+                except (OSError, ValueError, KeyError, json.JSONDecodeError):
+                    pass
             elif template_id == "stl_to_gmsh_python_prolate_spheroid_automatic_tetrahedra":
                 self.geometry_preset.setCurrentIndex(self.geometry_preset.findData("prolate_spheroid"))
             elif template_id == "stl_to_gmsh_python_sphere_automatic_tetrahedra":
@@ -777,6 +1912,8 @@ class StlToGmshDialog(QDialog):
             self.maximum_size.setText(f"{maximum:.6g}")
         self._active_geometry_preset = str(self.geometry_preset.currentData() or "sphere")
         self.geometry_preset.currentIndexChanged.connect(self._geometry_preset_changed)
+        self.pipe_tee_mode.currentIndexChanged.connect(self._pipe_tee_mode_changed)
+        self.region_surface_topology.currentIndexChanged.connect(self._refresh_command)
         self._density_changed()
         self._refresh_command()
 
@@ -784,7 +1921,7 @@ class StlToGmshDialog(QDialog):
         """Return the bundled STL, native validation Case and Python template Case."""
         if preset == "cylinder_internal_flow":
             case_directory = (
-                self._repository_root / "grid" / "stl_to_gmsh" / "3d"
+                self._repository_root / "grid" / "stl_to_gmsh" / "3d" / "fixtures"
                 / "cylinder_internal_flow" / "automatic_tetrahedra"
             )
             return (
@@ -795,7 +1932,7 @@ class StlToGmshDialog(QDialog):
         if preset not in {"sphere", "prolate_spheroid"}:
             return None
         case_directory = (
-            self._repository_root / "grid" / "stl_to_gmsh" / "3d" / preset
+            self._repository_root / "grid" / "stl_to_gmsh" / "3d" / "fixtures" / preset
             / "automatic_tetrahedra"
         )
         stl = case_directory / "python" / "input" / "model.stl"
@@ -807,6 +1944,10 @@ class StlToGmshDialog(QDialog):
 
     def _geometry_default_output(self, preset: str) -> Path:
         return UserDataPaths.discover().mesh_generation / preset / f"{preset}.msh"
+
+    def _pipe_tee_mode_changed(self, *_args) -> None:
+        if self.geometry_preset.currentData() == "pipe_tee_oecd_nea_vattenfall":
+            self._geometry_preset_changed()
 
     def _geometry_preset_changed(self, *_args) -> None:
         """Switch every geometry-dependent input when a preset is selected."""
@@ -827,6 +1968,59 @@ class StlToGmshDialog(QDialog):
         self.boundary_name.setEnabled(True)
         self.volume_name.setEnabled(True)
         definition = self._geometry_preset_paths(preset)
+        self.pipe_tee_mode.setVisible(preset == "pipe_tee_oecd_nea_vattenfall")
+
+        if preset in self._mesh_stage_cases:
+            self._prepare_registered_geometry_preset(
+                preset, previous, output_is_default
+            )
+            return
+
+        if preset == "pipe_tee_oecd_nea_vattenfall":
+            stl = (
+                UserDataPaths.discover().mesh_generation
+                / "generated_stl" / preset / f"{preset}.stl"
+            )
+            try:
+                gmsh = discover_gmsh()
+                if not gmsh:
+                    raise FileNotFoundError("Gmsh is required to generate the T-junction STL surface.")
+                stl.parent.mkdir(parents=True, exist_ok=True)
+                mode = str(self.pipe_tee_mode.currentData() or "main_left_branch_inlets")
+                generate_pipe_tee_stl(stl, gmsh, operating_mode=mode)
+                if self._project is not None:
+                    self._project = replace_project_stl(self._project, stl)
+                    manifest_path = Path(self._project["directory"]) / "project.json"
+                    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+                    manifest["template_case_id"] = None
+                    manifest["mesh_case_id"] = "stl_to_gmsh_pipe_tee_oecd_nea_vattenfall_occ_to_stl"
+                    manifest_path.write_text(
+                        json.dumps(manifest, indent=2, sort_keys=True) + "\n",
+                        encoding="utf-8",
+                        newline="\n",
+                    )
+                    self._project = load_mesh_project(Path(self._project["directory"]))
+                    self._project_directory = Path(self._project["directory"])
+                    self.stl_path.setText(str(self._project["stl_path"]))
+                else:
+                    self.stl_path.setText(str(stl))
+                self._mesh_case_id = "stl_to_gmsh_pipe_tee_oecd_nea_vattenfall_occ_to_stl"
+                self.boundary_name.setEnabled(False)
+                self.volume_name.setEnabled(False)
+                if output_is_default:
+                    self.output_path.setText(str(self._geometry_default_output(preset)))
+            except (OSError, ValueError, KeyError) as error:
+                QMessageBox.warning(self, "Cannot prepare T-junction STL", str(error))
+                self.geometry_preset.blockSignals(True)
+                self.geometry_preset.setCurrentIndex(
+                    self.geometry_preset.findData(previous)
+                )
+                self.geometry_preset.blockSignals(False)
+                self.pipe_tee_mode.setVisible(previous == "pipe_tee_oecd_nea_vattenfall")
+                return
+            self._active_geometry_preset = preset
+            self._refresh_command()
+            return
 
         if preset == "pipe_bend_90_degree":
             stl = (
@@ -972,6 +2166,80 @@ class StlToGmshDialog(QDialog):
         self._active_geometry_preset = preset
         self._refresh_command()
 
+    def _prepare_registered_geometry_preset(
+        self, preset: str, previous: str, output_is_default: bool,
+    ) -> None:
+        """Generate a registered STL from its stage.json contract."""
+        definition = self._mesh_stage_cases[preset]
+        output_root = UserDataPaths.discover().mesh_generation / "generated_stl"
+        try:
+            script, arguments, stl = build_stage_generator_command(
+                definition, self._repository_root, output_root=output_root
+            )
+            stl.parent.mkdir(parents=True, exist_ok=True)
+            # build_stage_generator_command returns arguments that already
+            # begin with the script path (same contract used by the progressive
+            # case dialog); do not prepend the script a second time.
+            subprocess.run(
+                [sys.executable, *arguments],
+                cwd=self._repository_root,
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            if not stl.is_file():
+                raise FileNotFoundError(
+                    f"Registered geometry generator did not create its STL: {stl}"
+                )
+            if self._project is not None:
+                self._project = replace_project_stl(self._project, stl)
+                manifest_path = Path(self._project["directory"]) / "project.json"
+                manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+                manifest["template_case_id"] = None
+                manifest["mesh_case_id"] = "stl_to_gmsh_generic_3d_mesh_handoff"
+                manifest_path.write_text(
+                    json.dumps(manifest, indent=2, sort_keys=True) + "\n",
+                    encoding="utf-8",
+                    newline="\n",
+                )
+                self._project = load_mesh_project(Path(self._project["directory"]))
+                self._project_directory = Path(self._project["directory"])
+                self.stl_path.setText(str(self._project["stl_path"]))
+            else:
+                self.stl_path.setText(str(stl))
+            self._mesh_case_id = "stl_to_gmsh_generic_3d_mesh_handoff"
+            mesh_defaults = definition.get("mesh_defaults", {})
+            density_preset = mesh_defaults.get("density_preset")
+            if density_preset is not None:
+                density_index = self.density.findData(str(density_preset))
+                if density_index < 0:
+                    raise ValueError(f"Unsupported registered mesh-density preset: {density_preset!r}")
+                self.density.setCurrentIndex(density_index)
+            target_size = mesh_defaults.get("target_size")
+            if target_size is not None:
+                target_size = float(target_size)
+                if not math.isfinite(target_size) or target_size <= 0:
+                    raise ValueError("Registered mesh target size must be positive and finite.")
+                self.mesh_size.setText(f"{target_size:.6g}")
+            self.boundary_name.setEnabled(False)
+            self.volume_name.setEnabled(False)
+            if output_is_default:
+                self.output_path.setText(str(self._geometry_default_output(preset)))
+        except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as error:
+            detail = getattr(error, "stderr", None) or str(error)
+            QMessageBox.warning(
+                self, "Cannot prepare registered STL geometry", str(detail)
+            )
+            self.geometry_preset.blockSignals(True)
+            self.geometry_preset.setCurrentIndex(
+                self.geometry_preset.findData(previous)
+            )
+            self.geometry_preset.blockSignals(False)
+            return
+
+        self._active_geometry_preset = preset
+        self._refresh_command()
+
     def _browse_stl(self) -> None:
         path, _ = QFileDialog.getOpenFileName(
             self, "Select STL surface", str(Path.home()), "STL files (*.stl);;All files (*)"
@@ -1068,15 +2336,97 @@ class StlToGmshDialog(QDialog):
         if not boundary or not volume:
             raise ValueError("Physical Group names must not be empty.")
         args.extend(["--boundary-name", boundary, "--volume-name", volume])
+        args.extend(["--region-surface-topology", str(self.region_surface_topology.currentData() or "reparametrize")])
         return args
 
     def _command_text(self) -> str:
         args = [sys.executable, *self._arguments()]
-        if os.name == "nt":
-            return subprocess.list2cmdline(args)
-        return shlex.join(args)
+        return format_command_arguments(args)
+
+    def _has_region_manifest(self) -> bool:
+        stl_text = self.stl_path.text().strip()
+        if not stl_text:
+            return False
+        directory = Path(stl_text).expanduser().parent
+        return any((directory / name).is_file() for name in ("region_manifest.json", "region_manifest_unified.json"))
+
+    def _update_reconstruction_info(self) -> None:
+        preset = str(self.geometry_preset.currentData() or "closed_shell")
+        has_regions = self._has_region_manifest()
+        self.region_surface_topology.setEnabled(has_regions)
+        if has_regions:
+            message = (
+                "Reconstruction method: region-aware closed STL; Gmsh surface reconstruction. "
+                "The checksum-bound manifest keeps wall, inflow and outflow identities; "
+                "Gmsh reparameterizes shared surface patches by default before tetrahedral "
+                "volume meshing. The advanced setting can preserve discrete patches when "
+                "reparameterization is unsuitable."
+            )
+        elif preset == "pipe_tee_oecd_nea_vattenfall":
+            message = (
+                "Reconstruction method: region-aware closed STL. The input is split into "
+                "wall, inflow and outflow STL patches; the converter checks their checksums "
+                "and verifies that the patches form an exact triangle partition. "
+                "This is a generic surface workflow: it does not use pipe radii or axes."
+            )
+        elif preset == "cylinder_internal_flow" or preset in self._mesh_stage_cases:
+            message = (
+                "Reconstruction method: region-aware closed STL shell. The geometry "
+                "generator supplies a region manifest for wall, inflow and outflow; "
+                "the generic STL-to-Gmsh adapter preserves these Physical Groups."
+            )
+        else:
+            message = (
+                "Reconstruction method: generic closed STL shell. Gmsh classifies the "
+                "triangulated surface and generates an automatic tetrahedral volume mesh."
+            )
+        self.reconstruction_info.setText(message)
+
+    def _refresh_mesh_report_summary(self) -> None:
+        report_path = Path(self.output_path.text()).expanduser().with_suffix(".report.json")
+        if not report_path.is_file():
+            self.mesh_report_view.setPlainText(
+                f"No mesh report is available yet: {report_path}"
+            )
+            return
+        try:
+            report = json.loads(report_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as error:
+            self.mesh_report_view.setPlainText(f"Cannot read mesh report: {error}")
+            return
+        lines = []
+        for name, stage in (report.get("stages") or {}).items():
+            if isinstance(stage, dict):
+                lines.append(f"{name}: {stage.get('status', 'UNKNOWN')} — {stage.get('message', '')}")
+        geometry = report.get("geometry_validation") or {}
+        region_counts = geometry.get("region_triangle_counts") or {}
+        if region_counts:
+            lines.append("Source region triangles: " + ", ".join(
+                f"{name}={count}" for name, count in sorted(region_counts.items())
+            ))
+            lines.append("Gmsh imported region patches: " + str(geometry.get("gmsh_import_patch_count", "unknown")))
+        if report.get("region_surface_topology"):
+            lines.append("Region surface topology: " + str(report["region_surface_topology"]))
+        mesh = report.get("mesh_summary") or {}
+        for group in mesh.get("physical_groups", []):
+            if isinstance(group, dict):
+                lines.append(
+                    f"Physical {group.get('dimension', '?')}D "
+                    f"{group.get('name', 'unnamed')}: {group.get('element_count', 0)} elements"
+                )
+        metrics = report.get("metrics") or {}
+        if metrics:
+            lines.append(
+                "Mesh totals: "
+                + ", ".join(f"{key}={value}" for key, value in metrics.items()
+                            if key in {"nodes", "tetrahedra", "surface_triangles"})
+            )
+        if not lines:
+            lines.append("The report contains no stage or mesh-summary details.")
+        self.mesh_report_view.setPlainText("\n".join(lines))
 
     def _refresh_command(self, *_args) -> None:
+        self._update_reconstruction_info()
         try:
             self.command_view.setPlainText(self._command_text())
             idle = self._process.state() == QProcess.ProcessState.NotRunning
@@ -1148,8 +2498,7 @@ class StlToGmshDialog(QDialog):
         self.output_view.appendPlainText(f"Program: {sys.executable}")
         self.output_view.appendPlainText(f"Script: {script}")
         rendered_arguments = (
-            subprocess.list2cmdline(script_arguments)
-            if os.name == "nt" else shlex.join(script_arguments)
+            format_command_arguments(script_arguments)
         )
         self.output_view.appendPlainText(f"Arguments: {rendered_arguments}")
         self._process.setWorkingDirectory(str(self._repository_root))
@@ -1229,11 +2578,33 @@ class StlToGmshDialog(QDialog):
             return
         from .mesh_validation_dialog import MeshValidationDialog
 
+        if (
+            self._mesh_case_id == "stl_to_gmsh_pipe_tee_oecd_nea_vattenfall_occ_to_stl"
+            and self._project is None
+        ):
+            try:
+                self._project = create_mesh_project_from_stl(
+                    self._repository_root,
+                    Path(self.stl_path.text()).expanduser().resolve(),
+                    "pipe_tee_oecd_nea_vattenfall",
+                )
+                self._project_directory = Path(self._project["directory"])
+            except (OSError, ValueError, KeyError) as error:
+                QMessageBox.warning(
+                    self, "Cannot prepare T-junction validation project", str(error)
+                )
+                return
+
         dialog = MeshValidationDialog(
             self._repository_root,
             mesh_file=mesh_path,
             project_directory=self._project_directory or mesh_path.parent,
             mesh_case_id=self._mesh_case_id,
+            operating_mode=(
+                str(self.pipe_tee_mode.currentData())
+                if self.geometry_preset.currentData() == "pipe_tee_oecd_nea_vattenfall"
+                else None
+            ),
             parent=self,
         )
         dialog.exec()
@@ -1247,6 +2618,7 @@ class StlToGmshDialog(QDialog):
     def _process_finished(self, exit_code: int, _exit_status) -> None:
         self._read_output()
         self.run_button.setEnabled(True)
+        self._refresh_mesh_report_summary()
         if exit_code == 0:
             mesh_path = Path(self.output_path.text()).expanduser()
             self.validate_button.setEnabled(mesh_path.is_file())
@@ -1286,4 +2658,4 @@ class StlToGmshDialog(QDialog):
         event.accept()
 
 
-__all__ = ["MeshGenerationDialog", "StlToGmshDialog"]
+__all__ = ["MeshGenerationDialog", "PipeTeeMeshDialog", "RectangularDuctMeshDialog", "StlToGmshDialog"]

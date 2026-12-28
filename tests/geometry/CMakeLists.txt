@@ -47,7 +47,8 @@ endif()
 # 2. Source and header directory definitions
 # ==============================================================================
 set ( INCLUDE_DIRS
-    ${CMAKE_SOURCE_DIR}/codes/geometry/include
+    ${CMAKE_SOURCE_DIR}/codes/geometry/core/include
+    ${CMAKE_SOURCE_DIR}/codes/geometry/gmsh/include
     ${CMAKE_SOURCE_DIR}/codes/geometry/stl/include
     ${CMAKE_SOURCE_DIR}/codes/global/include
     ${CMAKE_SOURCE_DIR}/codes/basic/include
@@ -69,22 +70,22 @@ set ( INCLUDE_DIRS
 )
 
 set ( SRC_DIRS
-    ${CMAKE_SOURCE_DIR}/codes/geometry/src/GridGeneration.cpp
-    ${CMAKE_SOURCE_DIR}/codes/geometry/src/GridWorkflow.cpp
-    ${CMAKE_SOURCE_DIR}/codes/geometry/src/GridConversion.cpp
-    ${CMAKE_SOURCE_DIR}/codes/geometry/src/GmshMeshReader.cpp
+    ${CMAKE_SOURCE_DIR}/codes/geometry/core/src/GridGeneration.cpp
+    ${CMAKE_SOURCE_DIR}/codes/geometry/core/src/GridWorkflow.cpp
+    ${CMAKE_SOURCE_DIR}/codes/geometry/gmsh/src/GmshMeshReader.cpp
+    ${CMAKE_SOURCE_DIR}/codes/geometry/stl/src/GeometryHash.cpp
     ${CMAKE_SOURCE_DIR}/codes/geometry/stl/src/StlMeshIO.cpp
+    ${CMAKE_SOURCE_DIR}/codes/geometry/stl/src/StlMeshInspector.cpp
     ${CMAKE_SOURCE_DIR}/codes/geometry/stl/src/StlSurfaceTopology.cpp
     ${CMAKE_SOURCE_DIR}/codes/geometry/stl/src/StlSurfaceCut.cpp
-    ${CMAKE_SOURCE_DIR}/codes/geometry/src/GridTypes.cpp
-    ${CMAKE_SOURCE_DIR}/codes/geometry/src/GridLayout.cpp
-    ${CMAKE_SOURCE_DIR}/codes/geometry/src/GridMediator.cpp
-    ${CMAKE_SOURCE_DIR}/codes/geometry/src/DomainInp.cpp
-    ${CMAKE_SOURCE_DIR}/codes/geometry/src/Su2Grid.cpp
+    ${CMAKE_SOURCE_DIR}/codes/geometry/stl/src/StlSurfaceCutExport.cpp
+    ${CMAKE_SOURCE_DIR}/codes/geometry/stl/src/StlSurfaceSweep.cpp
+    ${CMAKE_SOURCE_DIR}/codes/geometry/core/src/GridTypes.cpp
+    ${CMAKE_SOURCE_DIR}/codes/geometry/core/src/GridLayout.cpp
+    ${CMAKE_SOURCE_DIR}/codes/geometry/core/src/GridMediator.cpp
+    ${CMAKE_SOURCE_DIR}/codes/geometry/core/src/DomainInp.cpp
+    ${CMAKE_SOURCE_DIR}/codes/geometry/core/src/Plot3D.cpp
     # Shared unstructured mesh model and CGNS writer used by Gmsh and SU2 adapters.
-    ${CMAKE_SOURCE_DIR}/codes/geometry/src/UnstructuredMeshData.cpp
-    ${CMAKE_SOURCE_DIR}/codes/geometry/src/UnstructuredCgnsZoneWriter.cpp
-    ${CMAKE_SOURCE_DIR}/codes/geometry/src/Plot3D.cpp
     ${CMAKE_SOURCE_DIR}/codes/partition/src/Partition.cpp
     ${CMAKE_SOURCE_DIR}/codes/partition/src/StructuredPartition.cpp
     ${CMAKE_SOURCE_DIR}/codes/basic/src/Word.cpp
@@ -105,7 +106,6 @@ set ( SRC_DIRS
     ${CMAKE_SOURCE_DIR}/codes/special/src/Cavity.cpp
     ${CMAKE_SOURCE_DIR}/codes/special/src/Rae2822.cpp
     ${CMAKE_SOURCE_DIR}/codes/special/src/Cylinder.cpp
-    ${CMAKE_SOURCE_DIR}/codes/special/src/CgnsTest.cpp
     ${CMAKE_SOURCE_DIR}/codes/special/src/GridMachine.cpp
     ${CMAKE_SOURCE_DIR}/codes/special/src/GridLayoutParser.cpp
     ${CMAKE_SOURCE_DIR}/codes/special/src/Transfinite.cpp
@@ -160,31 +160,30 @@ set ( SRC_DIRS
     ${CMAKE_SOURCE_DIR}/codes/cgns/src/CgnsBc1to1.cpp
     ${CMAKE_SOURCE_DIR}/codes/cgns/src/CgnsBcConn.cpp
     ${CMAKE_SOURCE_DIR}/codes/cgns/src/CgnsPeriod.cpp
-    ${CMAKE_SOURCE_DIR}/codes/geometry/src/CalcGrid.cpp
-    ${CMAKE_SOURCE_DIR}/codes/geometry/src/GridInfoWriter.cpp
-    ${CMAKE_SOURCE_DIR}/codes/geometry/src/GridInfoSnapshotAdapter.cpp
-    ${CMAKE_SOURCE_DIR}/codes/geometry/src/GridInfoJsonWriter.cpp
-    ${CMAKE_SOURCE_DIR}/codes/geometry/src/GridElem.cpp
-    ${CMAKE_SOURCE_DIR}/codes/geometry/src/StrGrid.cpp
-    ${CMAKE_SOURCE_DIR}/codes/geometry/src/BcRecord.cpp
-    ${CMAKE_SOURCE_DIR}/codes/geometry/src/PointLocator.cpp
-    ${CMAKE_SOURCE_DIR}/codes/geometry/src/ElementHome.cpp
-    ${CMAKE_SOURCE_DIR}/codes/geometry/src/NodeMesh.cpp
-    ${CMAKE_SOURCE_DIR}/codes/geometry/src/UnsGrid.cpp
-    ${CMAKE_SOURCE_DIR}/codes/geometry/src/FaceTopo.cpp
-    ${CMAKE_SOURCE_DIR}/codes/geometry/src/CellTopo.cpp
-    ${CMAKE_SOURCE_DIR}/codes/geometry/src/InterFace.cpp
-    ${CMAKE_SOURCE_DIR}/codes/geometry/src/Boundary.cpp
-    ${CMAKE_SOURCE_DIR}/codes/geometry/src/PointManager.cpp
-    ${CMAKE_SOURCE_DIR}/codes/geometry/src/UnitElement.cpp
-    ${CMAKE_SOURCE_DIR}/codes/geometry/src/FaceSolver.cpp
-    ${CMAKE_SOURCE_DIR}/codes/geometry/src/FaceSearch.cpp
-    ${CMAKE_SOURCE_DIR}/codes/geometry/src/IFaceLink.cpp
-    ${CMAKE_SOURCE_DIR}/codes/geometry/src/ElemFeature.cpp
-    ${CMAKE_SOURCE_DIR}/codes/geometry/src/Grid.cpp
-    ${CMAKE_SOURCE_DIR}/codes/geometry/src/FaceMesh.cpp
-    ${CMAKE_SOURCE_DIR}/codes/geometry/src/CellMesh.cpp
-    ${CMAKE_SOURCE_DIR}/codes/geometry/src/SlipFace.cpp
+    ${CMAKE_SOURCE_DIR}/codes/geometry/core/src/CalcGrid.cpp
+    ${CMAKE_SOURCE_DIR}/codes/geometry/core/src/GridInfoWriter.cpp
+    ${CMAKE_SOURCE_DIR}/codes/geometry/core/src/GridInfoSnapshotAdapter.cpp
+    ${CMAKE_SOURCE_DIR}/codes/geometry/core/src/GridInfoJsonWriter.cpp
+    ${CMAKE_SOURCE_DIR}/codes/geometry/core/src/StrGrid.cpp
+    ${CMAKE_SOURCE_DIR}/codes/geometry/core/src/BcRecord.cpp
+    ${CMAKE_SOURCE_DIR}/codes/geometry/core/src/PointLocator.cpp
+    ${CMAKE_SOURCE_DIR}/codes/geometry/core/src/ElementHome.cpp
+    ${CMAKE_SOURCE_DIR}/codes/geometry/core/src/NodeMesh.cpp
+    ${CMAKE_SOURCE_DIR}/codes/geometry/core/src/UnsGrid.cpp
+    ${CMAKE_SOURCE_DIR}/codes/geometry/core/src/FaceTopo.cpp
+    ${CMAKE_SOURCE_DIR}/codes/geometry/core/src/CellTopo.cpp
+    ${CMAKE_SOURCE_DIR}/codes/geometry/core/src/InterFace.cpp
+    ${CMAKE_SOURCE_DIR}/codes/geometry/core/src/Boundary.cpp
+    ${CMAKE_SOURCE_DIR}/codes/geometry/core/src/PointManager.cpp
+    ${CMAKE_SOURCE_DIR}/codes/geometry/core/src/UnitElement.cpp
+    ${CMAKE_SOURCE_DIR}/codes/geometry/core/src/FaceSolver.cpp
+    ${CMAKE_SOURCE_DIR}/codes/geometry/core/src/FaceSearch.cpp
+    ${CMAKE_SOURCE_DIR}/codes/geometry/core/src/IFaceLink.cpp
+    ${CMAKE_SOURCE_DIR}/codes/geometry/core/src/ElemFeature.cpp
+    ${CMAKE_SOURCE_DIR}/codes/geometry/core/src/Grid.cpp
+    ${CMAKE_SOURCE_DIR}/codes/geometry/core/src/FaceMesh.cpp
+    ${CMAKE_SOURCE_DIR}/codes/geometry/core/src/CellMesh.cpp
+    ${CMAKE_SOURCE_DIR}/codes/geometry/core/src/SlipFace.cpp
     ${CMAKE_SOURCE_DIR}/codes/global/src/Ctrl.cpp
     ${CMAKE_SOURCE_DIR}/codes/global/src/Dimension.cpp
     ${CMAKE_SOURCE_DIR}/codes/global/src/Tolerance.cpp
@@ -203,11 +202,34 @@ set ( SRC_DIRS
     ${CMAKE_SOURCE_DIR}/codes/main/src/SimuBase.cpp
     ${CMAKE_SOURCE_DIR}/codes/parallel/src/BasicParallel.cpp
     ${CMAKE_SOURCE_DIR}/codes/parallel/src/Parallel.cpp
-    ${CMAKE_SOURCE_DIR}/codes/scalar/src/ScalarZone.cpp
-    ${CMAKE_SOURCE_DIR}/codes/scalar/src/ScalarGrid.cpp
     ${CMAKE_SOURCE_DIR}/codes/scalar/src/ScalarCgns.cpp
     ${CMAKE_SOURCE_DIR}/codes/scalar/src/ScalarIFace.cpp
 )
+
+# The legacy conversion dispatcher and its serializers require CGNS. Keep them
+# out of CPU-only builds; the native geometry library/CLI has no CGNS dependency.
+if (CGNS_ENABLE)
+    list(APPEND SRC_DIRS
+        ${CMAKE_SOURCE_DIR}/codes/geometry/core/src/GridConversion.cpp
+        ${CMAKE_SOURCE_DIR}/codes/geometry/core/src/GridElem.cpp
+        ${CMAKE_SOURCE_DIR}/codes/geometry/core/src/Su2Grid.cpp
+        ${CMAKE_SOURCE_DIR}/codes/geometry/core/src/UnstructuredMeshData.cpp
+        ${CMAKE_SOURCE_DIR}/codes/geometry/core/src/UnstructuredCgnsZoneWriter.cpp
+        ${CMAKE_SOURCE_DIR}/codes/special/src/CgnsTest.cpp
+    )
+else()
+    list(APPEND SRC_DIRS
+        ${CMAKE_SOURCE_DIR}/codes/geometry/core/src/GridConversionUnavailable.cpp
+    )
+endif()
+
+# ScalarGrid combines CGNS serialization with METIS partitioning.
+if (CGNS_ENABLE AND METIS_ENABLE)
+    list(APPEND SRC_DIRS
+        ${CMAKE_SOURCE_DIR}/codes/scalar/src/ScalarZone.cpp
+        ${CMAKE_SOURCE_DIR}/codes/scalar/src/ScalarGrid.cpp
+    )
+endif()
 
 # ==============================================================================
 # 3. Build a shared static library to avoid recompiling core sources for each test
@@ -253,8 +275,32 @@ add_oneflow_gtest(UnsGridTopologyTest UnsGridTopologyTest.cpp)
 add_oneflow_gtest(UnsGridBoundaryTopologyRoundTripTest UnsGridBoundaryTopologyRoundTripTest.cpp)
 add_oneflow_gtest(GridSummaryAdapterTest GridSummaryAdapterTest.cpp)
 add_oneflow_gtest(GmshMeshReaderTest GmshMeshReaderTest.cpp)
+add_oneflow_gtest(NativeMeshValidationTest NativeMeshValidationTest.cpp)
+add_executable(TjunctionContainmentValidatorTest TjunctionContainmentValidatorTest.cpp)
+target_link_libraries(TjunctionContainmentValidatorTest PRIVATE OneFLOW_Geometry GTest::gtest_main)
+gtest_discover_tests(TjunctionContainmentValidatorTest DISCOVERY_MODE PRE_TEST)
+add_executable(NativeStlVolumeMeshPipelineTest
+    NativeStlVolumeMeshPipelineTest.cpp
+    ${CMAKE_SOURCE_DIR}/codes/io/src/ProcessRunner.cpp
+)
+target_include_directories(NativeStlVolumeMeshPipelineTest PRIVATE
+    ${CMAKE_SOURCE_DIR}/codes/io/include
+)
+target_link_libraries(NativeStlVolumeMeshPipelineTest PRIVATE OneFLOW_Geometry GTest::gtest_main)
+gtest_discover_tests(NativeStlVolumeMeshPipelineTest DISCOVERY_MODE PRE_TEST)
 add_oneflow_gtest(StlMeshIOTest StlMeshIOTest.cpp)
-add_oneflow_gtest(StlSurfaceCutTest StlSurfaceCutTest.cpp)
+add_oneflow_gtest(StlMeshInspectorTest StlMeshInspectorTest.cpp)
+add_executable(StlSurfaceRegionManifestTest StlSurfaceRegionManifestTest.cpp)
+target_link_libraries(StlSurfaceRegionManifestTest PRIVATE OneFLOW_Geometry GTest::gtest_main)
+gtest_discover_tests(StlSurfaceRegionManifestTest DISCOVERY_MODE PRE_TEST)
+
+add_executable(TjunctionSurfaceExporterTest TjunctionSurfaceExporterTest.cpp)
+target_link_libraries(TjunctionSurfaceExporterTest PRIVATE OneFLOW_Geometry GTest::gtest_main)
+gtest_discover_tests(TjunctionSurfaceExporterTest DISCOVERY_MODE PRE_TEST)
+
+add_executable(StlSurfaceCutTest StlSurfaceCutTest.cpp)
+target_link_libraries(StlSurfaceCutTest PRIVATE OneFLOW_Geometry GTest::gtest_main)
+gtest_discover_tests(StlSurfaceCutTest DISCOVERY_MODE PRE_TEST)
 target_compile_definitions(StlSurfaceCutTest PRIVATE ONEFLOW_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 
 if (ONEFLOW_ENABLE_GMSH_INTEGRATION_TESTS)
@@ -266,6 +312,10 @@ else()
 endif()
 add_oneflow_gtest(ProcessRunnerTest ProcessRunnerTest.cpp)
 add_oneflow_gtest(StlVertexWeldingTest StlVertexWeldingTest.cpp)
+add_oneflow_gtest(StlSurfaceSweepTest StlSurfaceSweepTest.cpp)
+add_executable(PipeGeometryConstructorsTest PipeGeometryConstructorsTest.cpp)
+target_link_libraries(PipeGeometryConstructorsTest PRIVATE OneFLOW_Geometry GTest::gtest_main)
+gtest_discover_tests(PipeGeometryConstructorsTest DISCOVERY_MODE PRE_TEST)
 add_oneflow_gtest(GmshCgnsConversionTest GmshCgnsConversionTest.cpp)
 add_oneflow_gtest(GmshTwoQuadsOneFlowTest GmshTwoQuadsOneFlowTest.cpp)
 target_compile_definitions(GmshTwoQuadsOneFlowTest PRIVATE ONEFLOW_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
@@ -274,7 +324,9 @@ target_compile_definitions(GmshMeshReaderTest PRIVATE ONEFLOW_SOURCE_DIR="${CMAK
 add_oneflow_gtest(GridInfoSnapshotTest GridInfoSnapshotTest.cpp)
 add_oneflow_gtest(GridElemLifecycleTest GridElemLifecycleTest.cpp)
 add_oneflow_gtest(ScalarIFaceLifecycleTest ScalarIFaceLifecycleTest.cpp)
-add_oneflow_gtest(ScalarGridTopologyTest ScalarGridTopologyTest.cpp)
+if (CGNS_ENABLE AND METIS_ENABLE)
+    add_oneflow_gtest(ScalarGridTopologyTest ScalarGridTopologyTest.cpp)
+endif()
 
 add_oneflow_gtest(GridLayoutParserTest GridLayoutParserTest.cpp)
 add_oneflow_gtest(GridLayoutGenerationTest GridLayoutGenerationTest.cpp)
@@ -287,7 +339,9 @@ add_oneflow_gtest(ElementHomeTest ElementHomeTest.cpp)
 add_oneflow_gtest(FaceSearchBasicTest FaceSearchBasicTest.cpp)
 add_oneflow_gtest(FaceSolverStageTest FaceSolverStageTest.cpp)
 add_oneflow_gtest(RegionNameRegistryTest RegionNameRegistryTest.cpp)
-add_oneflow_gtest(BcTypeMapTest BcTypeMapTest.cpp)
+if (CGNS_ENABLE)
+    add_oneflow_gtest(BcTypeMapTest BcTypeMapTest.cpp)
+endif()
 add_oneflow_gtest(FaceTopoReorderLinkTest FaceTopoReorderLinkTest.cpp)
 add_oneflow_gtest(HXLookupTest HXLookupTest.cpp)
 add_oneflow_gtest(BcClassificationTest BcClassificationTest.cpp)

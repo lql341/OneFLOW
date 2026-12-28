@@ -28,6 +28,7 @@
 | Phase A–F 路线图与稳定编号 | [开发计划](plans/oneflow-development-plan.md) |
 | 当前工作切片、验收步骤与证据 | [开发 TODO](plans/oneflow-development-todo.md) |
 | 持续交接：环境、固定路径、启动顺序与问题记录 | [当前交接](handoff/oneflow-current-handoff.md) |
+| 浮点构建语义与 Strict/Fast 模式选择 | [浮点模式说明](runbooks/oneflow-floating-point-modes.md) |
 | 昆山工作区固定路径、作业规范与清理规则 | [昆山工作区操作手册](runbooks/oneflow-kunshan-workspace-runbook.md) |
 | DCU 移植方法：契约 → oracle → 门禁 → benchmark | [DCU 移植手册](runbooks/oneflow-dcu-porting-playbook-20260903.md) |
 | 主 solver 加速器架构与接入边界 | [DCU 架构审计](architecture/oneflow-1d-euler-dcu-architecture-audit-20260904.md) |
@@ -103,7 +104,9 @@ make html
 
 | 主题 | 文档 |
 |---|---|
-| Case 生命周期与增量验证契约 | [Case 生命周期契约](architecture/oneflow-case-lifecycle-contract.md) |
+| 原生 C++ 网格验证器接口、PASS/WARN/FAIL 语义与证据契约 | [原生网格验证契约](source/native_mesh_validation.rst) |\n| Case 生命周期与增量验证契约 | [Case 生命周期契约](architecture/oneflow-case-lifecycle-contract.md) |
+| T 型接头表面导出职责与跨语言数据契约 | [T 型接头表面导出契约](architecture/oneflow-tjunction-surface-export-contract.md) |
+| 通用 STL 几何处理接口与迁移契约 | [STL 几何处理框架](source/stl_geometry_processing_framework.rst) |
 | 系统架构审视清单 | [架构审视](source/architecture_review.rst) |
 | 运行时架构 | [运行时架构](source/runtime_architecture.rst) |
 | 网格、网格拓扑与 Workbench 架构 | [网格架构](source/mesh_architecture.rst)、[网格拓扑](source/grid_topology.rst)、[Workbench 架构](source/workbench_architecture.rst) |
@@ -113,3 +116,16 @@ make html
 | 变更预检与 Change Gate | [变更预检说明](source/change_preflight.rst) |
 
 顶层索引回答系统包含什么、为何这样组织、主要流程如何工作以及风险在哪里；专题文档解释算法、契约和实现细节。
+
+
+## CI Workflow 架构
+
+CI 入口、验收层次和 workflow 模块化方案见 [CI Workflow 架构](CI_WORKFLOW_ARCHITECTURE_zh_CN.md)。
+
+## 跨平台 Python Tooling 与 GUI 合约
+
+Windows、Ubuntu 和 macOS 共用 `.github/workflows/python-tools.yml` 的矩阵验收。该工作流负责 Python 工具链、GUI/Runtime 合约、Qt Workbench 无原生工具探测启动检查，以及相关几何工具测试。GUI 合约不是 macOS 独有工作流。
+
+Qt Workbench 启动检查由 `tools.oneflow_gui.test_workbench_startup` 实现，并纳入 `tools.oneflow_gui.runtime_contracts`；三平台均通过 `tools.oneflow_gui.preflight` 执行。测试使用隔离的用户数据目录和 Qt offscreen 平台插件，验证窗口可构造且构造过程不会提前探测原生工具。
+
+macOS 原生 CI 仍负责 Apple Clang、CMake/C++ 构建、原生测试及 Mesh-to-CFD 验证；移除其中重复的 GUI 合约步骤不代表移除 macOS 原生验证。

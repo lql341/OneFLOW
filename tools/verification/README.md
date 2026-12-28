@@ -34,6 +34,26 @@ Do not commit bare-line plots without axes text. Runtime GUI previews still writ
 user data paths (``~/.oneflow/contract-workbench/preview``), not the source tree.
 
 
+## Case implementation selection audit
+
+`case_implementation_audit.py` is the deterministic static gate for Case
+producer selection. It rejects default markers on multi-implementation
+catalog entries, detects known first-choice/default fallbacks in selection
+code, and checks that the Case repository and Mesh-to-CFD execution/workspace
+boundaries use the shared implementation resolver.
+
+Run it and its negative fixtures from the repository root:
+
+```powershell
+python -m tools.verification.case_implementation_audit
+python -m unittest tools.verification.test_case_implementation_audit tools.oneflow_gui.test_implementation_selection
+```
+
+The resolver contract is intentionally strict: a sole implementation is
+unambiguous; multiple implementations require an explicit ID. Workspace
+inspection may return a shared parent directory without choosing an
+implementation, but execution cannot use that unresolved selection.
+
 ## Generalized contract direction
 
 This directory currently implements the numerical/formula specialization of the
@@ -337,17 +357,27 @@ CMake configure/build/CTest/regression run.
 
 ## Python unittest contract evidence
 
-Versioned contracts may now declare `python_test` evidence using a fully
-qualified unittest class/method identity and a repository-relative source path
-in the evidence scope. The catalog parses the source with Python's AST and
-checks that the named class and test method are declared; it does not import
-the test module, execute the test, or promote `linked_not_executed` to a
-passing result.
+Versioned contracts declare `python_test` evidence using a stable semantic
+reference, `test-id:<id>`, and a repository-relative source path in the evidence
+scope. The corresponding unittest method carries the same ID in its docstring
+as `oneflow-contract-evidence: <id>`. The catalog parses the module with
+Python's AST and requires exactly one discoverable test method carrying that
+marker. Renaming a method does not break the link; deleting the test or its
+marker, or duplicating the ID, makes the evidence stale.
 
-The GUI process-execution contract uses this evidence kind to connect its
-process-control, Case Runner, and Workflow descendant-cancellation tests to
-the shared Contract Workbench. This is deliberately separate from the
-solver's accelerator-runtime lifecycle contract.
+The marker lives beside the behavior it identifies. There is no external test
+registry and no dynamic import. Legacy class/method references remain readable
+for compatibility. Static discovery does not execute tests or promote
+`linked_not_executed` to a passing result; execution records remain separate
+evidence.
+
+For process-backed workflow graphs, a successful child exit is not sufficient
+to mark a case successful when its structured cleanup result reports a failed
+cleanup operation. The graph converts that contradictory outcome to
+`failed`, preserves the return code and cleanup evidence, and blocks dependent
+cases. A successful but incomplete ownership boundary (for example,
+`direct_child_only`) remains distinguishable from a cleanup operation failure;
+it is preserved as a limitation rather than silently relabeled as complete.
 
 Focused validation:
 
@@ -686,3 +716,88 @@ python -m unittest tools.verification.test_contract_verification
 The Contract Workbench Verification / Evidence view displays the computed
 execution status and per-context evidence coverage alongside the unchanged
 declared status and the detailed execution history.
+
+
+## Geometry implementation compatibility policy
+
+\`geometry_implementation_audit.py\` is strict for newly introduced geometry cases
+and newly introduced backend implementations. The baseline snapshot in
+\`geometry_legacy_allowlist.json\` records the geometry cases and implementation
+(kind + runner path) that existed at the migration boundary. A backend added
+later to an old case is therefore classified \`STRICT_NEW\`; the case's legacy
+classification does not flow down to new implementations.
+
+The \`entries\` array is the exception allowlist. Each entry must identify a
+\`case_id\`, optionally an \`implementation_id\` (\`*\` is reserved for a
+case-level declaration gap), a non-empty reason, an introduction date, and
+one or more explicit rule IDs, `review_required: true`, and a concrete
+`migration_target`. Supported exemptions are deliberately narrow:
+
+- \`IMPLEMENTATION_DECLARATION\`
+- \`RUNNER_LAYOUT\`
+- \`CPP_NATIVE_DISPATCH\`
+- \`CASE_ROUTE_DECLARATION\`
+
+An allowlist entry never suppresses path safety, missing files, CMake source
+registration, shared-kernel definition checks, runtime failures, or mesh
+topology/physical-group validation. Do not add a broad "skip all" rule.
+New backends on legacy cases must pass strict checks unless separately reviewed
+and explicitly allowlisted. Even an allowlist entry can only apply to an
+implementation identity present in the baseline; it cannot grant an exemption
+to a newly added backend.
+
+Run the audit and policy tests from the repository root:
+
+\`\`\`powershell
+python -m tools.verification.geometry_implementation_audit --format text
+python -m tools.verification.geometry_implementation_audit --strict
+python -m unittest tools.verification.test_geometry_compatibility_policy
+\`\`\`
+
+The report separates legacy and strict-new cases and implementations, and
+prints allowlist entry and configured-exemption counts. If a synthetic or standalone
+repository has no baseline file, the audit fails closed into strict mode with
+zero exemptions. Legacy compatibility is a migration aid, not a correctness
+claim; functional checks remain mandatory.
+
+
+## Shared process terminal-state semantics
+
+The shared subprocess result exposes one terminal-state decision: cleanup
+operation failure yields `failed` before cancellation is considered; otherwise
+cancellation yields `cancelled`, a zero exit code yields `succeeded`, and a
+non-zero exit code yields `failed`. Case Runner and Workflow Process consume
+this same result instead of maintaining separate state mappings. Contextual
+messages remain local to each caller, while structured cleanup details and the
+original return code remain attached to the result.
+
+
+## Background task cancellation propagation
+
+Background task stop requests are persistent task signals shared by the task
+registry, detached host, and project runner. The host first allows a cooperative
+child to observe the signal and cancel its own supervised process group; only
+after the bounded grace period does the host fall back to terminating the host
+process tree. This matters on POSIX, where nested process groups are independent
+and terminating only the project-runner group does not guarantee that a
+separately isolated solver group is stopped.
+
+
+## Process output stream is part of execution success
+
+The shared process result records stdout read and close failures as structured
+output errors. Either condition makes the process execution fail even when the
+child returns exit code zero. Runner and Workflow Process preserve this
+terminal state while retaining the original exit code and cleanup evidence.
+
+
+## Structured process output failures
+
+The shared process lifecycle reports stdout reader and stream-close failures as
+`ProcessExecution.output_errors`. Workflow process results, graph case results,
+persisted workflow step records, and `ExecutionRecord.diagnostics` preserve these
+errors as structured data in addition to the human-readable message. An output
+failure is terminally `failed` even when the child process exits with code zero;
+the workflow graph therefore blocks dependent cases. Background project execution
+also returns a failing process status rather than treating exit code zero alone as
+success when output supervision failed.

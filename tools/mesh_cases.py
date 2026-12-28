@@ -238,10 +238,78 @@ def validate_case(repository_root: Path, entry: dict[str, Any]) -> list[str]:
                         errors.append(f"{case_id}: duplicate implementation id {variant_id}")
                     else:
                         variant_ids.append(variant_id)
-                    if variant_kind not in {"python", "cpp"}:
+                    if variant_kind not in {"python", "hybrid", "cpp"}:
                         errors.append(f"{case_id}: unsupported implementation kind {variant_kind!r}")
-                    if not isinstance(variant_script, str) or not variant_script:
-                        errors.append(f"{case_id}: implementation {variant_id!r} requires a runner script")
+                    target_kind = variant.get("target_kind")
+                    workspace_component = variant.get("workspace_component")
+                    if target_kind is not None and target_kind not in {"python", "hybrid", "cpp"}:
+                        errors.append(
+                            f"{case_id}: implementation {variant_id!r} has "
+                            f"unsupported target_kind {target_kind!r}"
+                        )
+                    expected_component = target_kind or variant_kind
+                    if target_kind is not None and workspace_component != target_kind:
+                        errors.append(
+                            f"{case_id}: implementation {variant_id!r} workspace_component "
+                            f"must match target_kind {target_kind!r}"
+                        )
+                    elif workspace_component is not None and workspace_component != expected_component:
+                        errors.append(
+                            f"{case_id}: implementation {variant_id!r} workspace_component "
+                            f"must match intended target {expected_component!r}"
+                        )
+                    runner = variant.get("runner", "script")
+                    if runner not in {"script", "native_cli"}:
+                        errors.append(
+                            f"{case_id}: implementation {variant_id!r} has "
+                            f"unsupported runner {runner!r}"
+                        )
+                    status = variant.get("status", "Implemented")
+                    supported_statuses = {
+                        "Not Implemented", "Implemented", "Not Verified",
+                        "Blocked", "Ready", "Not Applicable",
+                    }
+                    if status not in supported_statuses:
+                        errors.append(
+                            f"{case_id}: implementation {variant_id!r} has "
+                            f"unsupported status {status!r}"
+                        )
+                    if status in {"Not Implemented", "Not Applicable"}:
+                        if variant_script is not None or variant.get("command") is not None:
+                            errors.append(
+                                f"{case_id}: implementation {variant_id!r} "
+                                f"with status {status!r} must not declare an executable"
+                            )
+                        reason = variant.get("reason")
+                        if not isinstance(reason, str) or not reason.strip():
+                            errors.append(
+                                f"{case_id}: implementation {variant_id!r} "
+                                f"with status {status!r} requires a non-empty reason"
+                            )
+                    elif runner == "native_cli":
+                        command = variant.get("command")
+                        if variant_kind != "cpp":
+                            errors.append(
+                                f"{case_id}: native_cli runner requires kind 'cpp'"
+                            )
+                        if (
+                            not isinstance(command, str)
+                            or not command
+                            or any(not (character.islower() or character.isdigit() or character == "-")
+                                   for character in command)
+                        ):
+                            errors.append(
+                                f"{case_id}: implementation {variant_id!r} "
+                                "requires a valid native C++ CLI command"
+                            )
+                        if variant_script is not None:
+                            errors.append(
+                                f"{case_id}: native_cli implementation must not declare a runner script"
+                            )
+                    elif not isinstance(variant_script, str) or not variant_script:
+                        errors.append(
+                            f"{case_id}: implementation {variant_id!r} requires a runner script"
+                        )
                     else:
                         variant_path = resolve_case_path(
                             repository_root, variant_script,
@@ -251,6 +319,12 @@ def validate_case(repository_root: Path, entry: dict[str, Any]) -> list[str]:
                             errors.append(f"{case_id}: implementation runner not found: {variant_path}")
                 default_implementation = execution.get("default_implementation")
                 defaults = [item.get("id") for item in variants if isinstance(item, dict) and item.get("default")]
+                if len(variants) > 1 and (
+                    default_implementation is not None or defaults
+                ):
+                    errors.append(
+                        f"{case_id}: multi-implementation Case must not declare a default implementation"
+                    )
                 if default_implementation is not None and default_implementation not in variant_ids:
                     errors.append(f"{case_id}: default implementation is not registered")
                 if len(defaults) > 1:

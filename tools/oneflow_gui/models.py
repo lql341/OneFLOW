@@ -6,6 +6,8 @@ from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
 
+from .process_execution import ProcessCleanupResult
+
 
 class RunState(str, Enum):
     """Lifecycle states displayed for each case in the run queue."""
@@ -23,8 +25,12 @@ class CaseImplementation:
 
     implementation_id: str
     kind: str
-    runner_script: Path
+    runner_script: Path | None = None
     compiler_standard: str | None = None
+    command: str | None = None
+    mesh_size: float | None = None
+    cut_inset_diameter_factor: float | None = None
+    runner: str = "script"
 
 
 @dataclass(frozen=True, slots=True)
@@ -56,3 +62,4 @@ class CaseRunResult:
     return_code: int | None
     workspace: Path
     message: str
+    cleanup: ProcessCleanupResult | None = None

@@ -5,12 +5,14 @@
 #include <cmath>
 #include <cstring>
 #include <fstream>
+#include <filesystem>
 #include <iomanip>
 #include <iterator>
 #include <limits>
 #include <map>
 #include <sstream>
 #include <stdexcept>
+#include <system_error>
 
 namespace ONEFLOW {
 namespace {
@@ -248,6 +250,12 @@ void CheckOutput(std::ofstream& output, const std::string& fileName)
     if (!output) throw std::runtime_error("Failed writing STL output: " + fileName);
 }
 
+void EnsureOutputParentDirectory(const std::string& fileName)
+{
+    const std::filesystem::path parent = std::filesystem::path(fileName).parent_path();
+    if (!parent.empty()) std::filesystem::create_directories(parent);
+}
+
 } // namespace
 
 StlMesh StlMeshReader::Read(const std::string& fileName, StlFormat format)
@@ -449,6 +457,7 @@ void StlMeshWriter::WriteASCII(
                 "ASCII STL cannot preserve nonzero binary facet attributes");
     }
 
+    EnsureOutputParentDirectory(fileName);
     std::ofstream output(fileName, std::ios::binary);
     if (!output) throw std::runtime_error("Cannot open STL output: " + fileName);
     const std::string name = AsciiSolidName(mesh.header);
@@ -494,12 +503,40 @@ void StlMeshWriter::WriteBinary(
         AppendU16(bytes, triangle.attribute);
     }
 
+    EnsureOutputParentDirectory(fileName);
     std::ofstream output(fileName, std::ios::binary);
     if (!output) throw std::runtime_error("Cannot open STL output: " + fileName);
     output.write(
         reinterpret_cast<const char*>(bytes.data()),
         static_cast<std::streamsize>(bytes.size()));
     CheckOutput(output, fileName);
+}
+
+void ConvertStlFile(
+    const std::string& inputFile,
+    const std::string& outputFile,
+    StlFormat outputFormat)
+{
+    if (outputFormat == StlFormat::Auto)
+        throw std::invalid_argument("STL conversion output format must be ASCII or Binary");
+
+    const auto sourcePath = std::filesystem::weakly_canonical(
+        std::filesystem::absolute(inputFile));
+    const auto destinationPath = std::filesystem::weakly_canonical(
+        std::filesystem::absolute(outputFile));
+    std::error_code equivalentError;
+    if (sourcePath == destinationPath ||
+        (std::filesystem::exists(outputFile) &&
+         std::filesystem::equivalent(inputFile, outputFile, equivalentError) &&
+         !equivalentError))
+        throw std::invalid_argument(
+            "STL conversion input and output paths must identify different files");
+
+    const StlMesh mesh = StlMeshReader::Read(inputFile, StlFormat::Auto);
+    if (outputFormat == StlFormat::ASCII)
+        StlMeshWriter::WriteASCII(outputFile, mesh);
+    else
+        StlMeshWriter::WriteBinary(outputFile, mesh);
 }
 
 } // namespace ONEFLOW

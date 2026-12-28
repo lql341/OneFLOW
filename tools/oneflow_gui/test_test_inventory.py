@@ -131,6 +131,19 @@ class TestInventoryDiscoveryTest(unittest.TestCase):
             "grid/tests/python/stl_to_gmsh/test_stl_to_gmsh_geometry.py",
             sources,
         )
+        registry = audit_python_test_registry(repository_root)
+        self.assertIn(
+            "grid/tests/python/stl_to_gmsh/test_mesh_validation.py",
+            registry["registered"],
+        )
+        self.assertIn(
+            "grid/tests/python/stl_to_gmsh/test_planar_cut.py",
+            registry["registered"],
+        )
+        self.assertIn(
+            "grid/tests/python/stl_to_gmsh/test_surface_mesh_export.py",
+            registry["registered"],
+        )
 
     def test_discovery_order_is_stable(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -174,6 +187,18 @@ class TestInventoryDiscoveryTest(unittest.TestCase):
                 for item in lifecycle_tests
             )
         )
+
+    def test_geometry_audit_is_registered_and_discoverable(self) -> None:
+        repository_root = Path(__file__).resolve().parents[2]
+        records = discover_tests(repository_root)
+        audit_tests = [
+            item for item in records
+            if item["source"] == "tools/verification/test_geometry_audit.py"
+        ]
+        self.assertTrue(audit_tests)
+        registry = audit_python_test_registry(repository_root)
+        self.assertIn("tools/verification/test_geometry_audit.py", registry["registered"])
+        self.assertEqual(registry["unregistered"], ())
 
     def test_discovers_contract_catalog_tests_for_workbench(self) -> None:
         repository_root = Path(__file__).resolve().parents[2]
@@ -362,6 +387,26 @@ class TestInventoryDiscoveryTest(unittest.TestCase):
         self.assertIn(
             "tools/mesh_contracts/test_snapshot.py",
             audit["registered"],
+        )
+        self.assertIn(
+            "grid/tests/python/stl_to_gmsh/test_pipe_tee_surface_regions.py",
+            audit["registered"],
+        )
+        self.assertIn(
+            "tools/oneflow_gui/test_stl_format_conversion_dialog.py",
+            audit["registered"],
+        )
+        self.assertIn(
+            "tools/oneflow_gui/test_stl_inspection_dialog.py",
+            audit["registered"],
+        )
+        self.assertIn(
+            "tools/oneflow_gui/test_process_execution.py",
+            audit["registered"],
+        )
+        self.assertIn(
+            "tools/oneflow_gui/test_native_stl_conversion_cli.py",
+            audit["excluded"],
         )
         self.assertTrue(audit["discovered"])
         self.assertTrue(audit["registered"])

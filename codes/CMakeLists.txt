@@ -143,30 +143,38 @@ if ( OpenACC_CXX_FOUND AND AUTO_ACC )
     list ( APPEND PRJ_COMPILE_DEF ENABLE_OPENACC )
     message ( STATUS "ENV{NVCC_COMPILER}  = $ENV{NVCC_COMPILER}" )
     if ( $ENV{NVCC_COMPILER} MATCHES "NVCC_COMPILER" )
-        #set( ACC_FLAG "-fast -Minfo=accel -gpu=cc60,cc70,cc75,cc80" )
-        set( ACC_FLAG "-fast ${GPUFLAGS}" )
         list ( APPEND PRJ_COMPILE_DEF NVCC_COMPILER_ENABLED )
+        if ( ONEFLOW_FLOATING_POINT_MODE STREQUAL "FAST" )
+            set ( ACC_FLAG "-fast ${GPUFLAGS}" )
+        else()
+            set ( ACC_FLAG "${GPUFLAGS}" )
+        endif()
     else()
-        #set( ACC_FLAG "-Ofast" )
-        #set( ACC_FLAG "-Ofast ${GPUFLAGS}" )
-        #set( ACC_FLAG "-Ofast -foffload=disable" )
-        set( ACC_FLAG "-Ofast -foffload=disable" )
+        if ( ONEFLOW_FLOATING_POINT_MODE STREQUAL "FAST" )
+            set ( ACC_FLAG "-Ofast -foffload=disable" )
+        else()
+            # Keep OpenACC enabled without silently enabling relaxed FP semantics.
+            set ( ACC_FLAG "-foffload=disable" )
+        endif()
     endif()
+    message ( STATUS "OpenACC floating-point mode = ${ONEFLOW_FLOATING_POINT_MODE}" )
     set ( OpenACC_CXX_FLAGS "${OpenACC_CXX_FLAGS} ${ACC_FLAG}" )
 endif ()
 
 message ( STATUS "OpenACC_CXX_FLAGS now = ${OpenACC_CXX_FLAGS}" )
 
-find_package ( OpenMP )
-if ( OpenMP_FOUND )
+find_package ( OpenMP REQUIRED COMPONENTS CXX )
+if ( OpenMP_CXX_FOUND )
     list ( APPEND PRJ_COMPILE_DEF ENABLE_OPENMP )
     message ( STATUS "OpenMP_CXX_INCLUDE_DIRS  = ${OpenMP_CXX_INCLUDE_DIRS}" )
     message ( STATUS "OpenMP_CXX_LIBRARIES  = ${OpenMP_CXX_LIBRARIES}" )
     message ( STATUS "OpenMP_CXX_FLAGS  = ${OpenMP_CXX_FLAGS}" )
-    list ( APPEND PRJ_LIBRARIES ${OpenMP_CXX_LIBRARIES} )
+    # Keep the complete OpenMP usage requirements attached to the runtime
+    # target: compiler flags, header search paths, and runtime linkage.
+    list ( APPEND PRJ_LIBRARIES OpenMP::OpenMP_CXX )
+else ()
+    message ( FATAL_ERROR "OpenMP C++ support is required by OneFLOW runtime sources." )
 endif ()
-
-set ( CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} ${OpenMP_CXX_FLAGS}" )
 if ( OpenACC_CXX_FOUND AND AUTO_ACC )
     set ( CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} ${OpenACC_CXX_FLAGS}" )
 endif ()
@@ -416,7 +424,135 @@ if ( NOT CGNS_ENABLE )
     list ( FILTER PRJ_SRC_LIST EXCLUDE REGEX "/codes/cgns/" )
     list ( FILTER PRJ_HEADER_LIST EXCLUDE REGEX "/codes/cgns/" )
     list ( FILTER PRJ_INCLUDE_DIRS EXCLUDE REGEX "/codes/cgns/" )
+    # These legacy adapters include CGNS APIs but live outside codes/cgns.
+    # The runtime target must apply the same optional-source boundary as the
+    # GeometryCore tests; otherwise a CPU-only application still compiles them.
+    list ( FILTER PRJ_SRC_LIST EXCLUDE REGEX
+        "/codes/(geometry/core/src/(GridConversion|GridElem|Su2Grid|UnstructuredMeshData|UnstructuredCgnsZoneWriter)|special/src/CgnsTest|scalar/src/ScalarCgns)\\.cpp$" )
+    # GridConversionUnavailable is the sole implementation of ConvertGrid
+    # when the legacy CGNS conversion adapter is disabled.
+    list ( FILTER PRJ_SRC_LIST EXCLUDE REGEX "/codes/geometry/core/src/GridConversion\\.cpp$" )
+else()
+    # The real dispatcher and unavailable stub define the same public symbol.
+    # Select exactly one implementation for every build configuration.
+    list ( FILTER PRJ_SRC_LIST EXCLUDE REGEX "/codes/geometry/core/src/GridConversionUnavailable\\.cpp$" )
 endif()
+
+if ( NOT CGNS_ENABLE OR NOT METIS_ENABLE )
+    # This legacy scalar partition chain needs both optional libraries.
+    list ( FILTER PRJ_SRC_LIST EXCLUDE REGEX
+        "/codes/scalar/src/(MetisGrid|ScalarMetis|ScalarGrid|ScalarZone)\\.cpp$" )
+endif()
+
+# Build the reusable geometry kernel once. Both the OneFLOW application
+# and future geometry frontends link this library instead of compiling the
+# same implementation files into separate executables.
+set ( ONEFLOW_GEOMETRY_KERNEL_SOURCES
+    ${CMAKE_CURRENT_SOURCE_DIR}/geometry/gmsh/src/GmshMeshReader.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/geometry/gmsh/src/NativeVolumeMeshPipeline.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/geometry/gmsh/src/TjunctionContainmentValidator.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/geometry/gmsh/src/NativeStlVolumeMeshPipeline.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/geometry/gmsh/src/TriangleRegionProvenance.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/geometry/gmsh/src/CfdBoundaryAdapter.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/geometry/stl/src/GeometryHash.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/geometry/stl/src/StlMeshIO.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/geometry/stl/src/StlMeshInspector.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/geometry/stl/src/StlSurfaceRegionManifest.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/geometry/stl/src/TjunctionSurfaceExporter.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/geometry/stl/src/StlSurfaceCut.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/geometry/stl/src/StlSurfaceCutExport.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/geometry/stl/src/StlSurfaceSweep.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/geometry/stl/src/StlSurfaceTopology.cpp
+)
+set ( ONEFLOW_GEOMETRY_KERNEL_HEADERS
+    ${CMAKE_CURRENT_SOURCE_DIR}/geometry/gmsh/include/GmshMeshReader.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/geometry/gmsh/include/NativeVolumeMeshPipeline.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/geometry/gmsh/include/NativeMeshValidation.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/geometry/gmsh/include/TjunctionContainmentValidator.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/geometry/gmsh/include/NativeStlVolumeMeshPipeline.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/geometry/gmsh/include/TriangleRegionProvenance.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/geometry/gmsh/include/CfdBoundaryAdapter.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/geometry/stl/include/GeometryHash.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/geometry/stl/include/StlMeshIO.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/geometry/stl/include/StlMeshInspector.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/geometry/stl/include/StlSurfaceRegionManifest.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/geometry/stl/include/TjunctionSurfaceExporter.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/geometry/stl/include/StlSurfaceCut.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/geometry/stl/include/StlSurfaceCutExport.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/geometry/stl/include/StlSurfaceSweep.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/geometry/stl/include/StlSurfaceTopology.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/geometry/stl/include/StlVertexWelding.h
+)
+list ( REMOVE_ITEM PRJ_SRC_LIST ${ONEFLOW_GEOMETRY_KERNEL_SOURCES} )
+list ( REMOVE_ITEM PRJ_HEADER_LIST ${ONEFLOW_GEOMETRY_KERNEL_HEADERS} )
+list ( FILTER PRJ_SRC_LIST EXCLUDE REGEX "/codes/geometry/constructors/src/" )
+
+add_library ( OneFLOW_Geometry STATIC
+    ${ONEFLOW_GEOMETRY_KERNEL_SOURCES}
+    ${ONEFLOW_GEOMETRY_KERNEL_HEADERS}
+)
+target_include_directories ( OneFLOW_Geometry
+    PUBLIC
+        ${CMAKE_CURRENT_SOURCE_DIR}/geometry/stl/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/geometry/gmsh/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/geometry/core/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/io/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/basic/include
+)
+target_compile_features ( OneFLOW_Geometry
+    PUBLIC
+        cxx_std_20
+)
+target_link_libraries ( OneFLOW_Geometry
+    PUBLIC
+        nlohmann_json::nlohmann_json
+)
+
+# Reusable analytic geometry constructors are part of the geometry kernel.
+target_sources ( OneFLOW_Geometry PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/geometry/constructors/src/PipeGeometryConstructors.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/geometry/constructors/include/PipeGeometryConstructors.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/geometry/constructors/src/RectangularDuctGeometryConstructors.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/geometry/constructors/include/RectangularDuctGeometryConstructors.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/geometry/constructors/src/HexagonalDuctGeometryConstructors.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/geometry/constructors/include/HexagonalDuctGeometryConstructors.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/geometry/constructors/src/RectangularDiffuserGeometryConstructors.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/geometry/constructors/include/RectangularDiffuserGeometryConstructors.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/geometry/constructors/src/RectangularCBendDiffuserGeometryConstructors.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/geometry/constructors/include/RectangularCBendDiffuserGeometryConstructors.h
+)
+target_include_directories ( OneFLOW_Geometry PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/geometry/constructors/include
+)
+
+# Shared native geometry command-line frontend.
+add_executable ( OneFLOW_Geometry_CLI
+    ${CMAKE_CURRENT_SOURCE_DIR}/../tools/geometry_cli/OneFLOW_Geometry_CLI.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../tools/geometry_cli/RectangularDuctGeometryCLI.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../tools/geometry_cli/RectangularDuctGeometryCLI.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/../tools/geometry_cli/HexagonalDuctGeometryCLI.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../tools/geometry_cli/HexagonalDuctGeometryCLI.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/../tools/geometry_cli/RectangularDiffuserGeometryCLI.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../tools/geometry_cli/RectangularDiffuserGeometryCLI.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/../tools/geometry_cli/RectangularCBendDiffuserGeometryCLI.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../tools/geometry_cli/RectangularCBendDiffuserGeometryCLI.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/../tools/geometry_cli/VariableSectionPipeGeometryCLI.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../tools/geometry_cli/VariableSectionPipeGeometryCLI.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/../tools/geometry_cli/OECDNEAVattenfallTeeGeometryCLI.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/../tools/geometry_cli/CircularTeeGeometryCLI.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../tools/geometry_cli/CircularTeeGeometryCLI.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/../tools/geometry_cli/SquarePipeTeeGeometryCLI.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../tools/geometry_cli/SquarePipeTeeGeometryCLI.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/../grid/stl_to_gmsh/3d/pipe_tee/oecd_nea_vattenfall/geometry/cpp/generate_pipe_tee.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/io/src/ProcessRunner.cpp
+)
+target_link_libraries ( OneFLOW_Geometry_CLI PRIVATE OneFLOW_Geometry )
+target_link_libraries ( OneFLOW_Geometry_CLI PRIVATE nlohmann_json::nlohmann_json )
+target_compile_features ( OneFLOW_Geometry_CLI PRIVATE cxx_std_20 )
+target_include_directories ( OneFLOW_Geometry_CLI PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/io/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/basic/include
+)
 
 GetGlobalValue ( THIRD_PROPERTY::INCLUDE_DIRS THIRD_INCLUDE_DIRS )
 
@@ -468,6 +604,7 @@ target_link_directories ( OneFLOW_RuntimeObjects
 target_link_libraries ( OneFLOW_RuntimeObjects
     PUBLIC
         ${PRJ_LIBRARIES}
+        OneFLOW_Geometry
 )
 
 target_compile_features ( OneFLOW_RuntimeObjects
@@ -522,7 +659,7 @@ endif()
 set ( PRJ_SYSTEM_DIR ${PRJ_ROOT_DIR}/system/ )
 set ( PRJ_DOCUMENT_DIR ${PRJ_ROOT_DIR}/docs/ )
 
-install ( TARGETS ${PROJECT_NAME} ${USER_LIBS} ${THIRD_LIBRARIES}
+install ( TARGETS ${PROJECT_NAME} OneFLOW_Geometry OneFLOW_Geometry_CLI ${USER_LIBS} ${THIRD_LIBRARIES}
     RUNTIME DESTINATION bin 
     LIBRARY DESTINATION lib
     ARCHIVE DESTINATION lib

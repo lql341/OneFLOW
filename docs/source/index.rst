@@ -34,15 +34,17 @@ Mesh and engineering workflows
 ------------------------------
 
 * :doc:`geometry_asset_architecture` — format-independent geometry assets, definitions, representations, provenance and derivation.
-* :doc:`mesh_architecture` — mesh information levels, snapshots, and format adapters.
+* :doc:`mesh_architecture` — mesh information levels, snapshots, and format adapters.\n* :doc:`native_mesh_validation` — native C++ validator interface, PASS/WARN/FAIL semantics, report evidence, and event boundaries.
 * :doc:`stl_mesh_io` — native C++ STL ASCII/Binary I/O, facet semantics, and reader/writer verification.
 * :doc:`gmsh_interface` — Gmsh MSH 4.1-first input adapter, version support, semantic mapping, and conversion validation.
 * :doc:`stl_to_gmsh_2d` — planar STL boundary extraction, explicit CFD boundary groups, and Gmsh 2D generation.
 * :doc:`stl_to_gmsh_3d` — cube STL volume reconstruction, fixed HEXA_8/TETRA_4 topology, and automatic tetrahedral meshing.
 * :doc:`stl_geometry_generation` — parameterized STL geometry library, GUI workflow, sphere/spheroid/cylinder construction, patch identity, units and artifact policy.
 * :doc:`stl_pipe_bend` — swept circular-section 90-degree pipe bend, Python/C++ generators, patch semantics and analytic volume checks.
+* :doc:`stl_pipe_tee` — OECD/NEA–Vattenfall T-junction geometry, published operating point, measurement stations, and reserved future validation scope.
 * :doc:`mesh_stl_geometry_pipeline` — geometry asset preparation, STL validation, C++/Python adapters, Gmsh reconstruction and CFD handoff.
-* :doc:`stl_generic_surface_cutting` — blind-input STL cutting with two arbitrary planar sections and generated end caps.
+* :doc:`stl_generic_surface_cutting` — blind-input STL cutting with named planar sections, generated end caps, and region mapping.
+* :doc:`python_hybrid_cpp_architecture` — Python Reference, Hybrid Execution, C++ Native, shared algorithm contracts, cross-validation, and T-Junction-first migration.
 * :doc:`stl_to_gmsh_sphere` — unit-sphere STL validation, Gmsh surface reconstruction, tetrahedral volume generation, commands, and evidence.
 * :doc:`stl_to_gmsh_prolate_spheroid` — 6:1 prolate spheroid STL, automatic tetrahedral meshing, and Mesh-to-CFD smoke route.
 * :doc:`stl_to_gmsh_commands` — copy-and-run commands for generating 3-D tetrahedral meshes from closed STL surfaces and controlling mesh size.
@@ -66,6 +68,8 @@ Developer resources
 * :doc:`test_inventory` — source-discovered test catalog, separated by framework, with input/expected/result contracts.
 * :doc:`cmake_build_architecture` — module source discovery, compatibility rules, dependency boundaries, and CMake self-tests.
 * :doc:`runtime_architecture` — runtime entry points, configuration boundaries, execution flow, and refactoring rules.
+* :doc:`gui_process_lifecycle` — shared process-group creation, detached host launch, process-tree termination, and cross-platform lifecycle tests.
+* :doc:`gui_runtime_platforms` — platform-specific file locking, executable discovery, user-data paths, and runtime capability boundaries.
 * :doc:`runtime_environment` — runtime dependency introspection, CGNS version evidence, CLI JSON, and Workbench display.
 * :doc:`runtime_case_lifecycle` — production CLI-to-case execution sequence, configuration ingestion, cleanup ownership, and integration evidence.
 * :doc:`database_architecture` — parameter ownership, type-erased storage, const access, field pointer registration, and serialization contracts.
@@ -74,6 +78,7 @@ Developer resources
 * `Development principles and regression-prevention checklist <https://github.com/eric2003/OneFLOW/blob/hexin/doc/DEVELOPMENT_PRINCIPLES.md>`_ — durable engineering rules, recurring defect patterns, and pre/post-change checks.
 * :doc:`architecture_priority_roadmap` — ranked investment sequence by system-wide return, verification cost, and cross-subsystem leverage.
 * :doc:`verification_evidence_lifecycle` — how claims, tests, runs, artifacts, numerical results, and references form an auditable evidence chain.
+* :doc:`geometry_audit` — deterministic static checks for geometry assets and executable mesh-case declarations.
 * `AI project context and refactoring handoff <https://github.com/eric2003/OneFLOW/blob/hexin/doc/AI_CONTEXT.md>`_ — current focus, verified findings, open gaps, and next actions for continuing work.
 * :doc:`workbench_architecture` — Workbench concepts, service boundaries, run lifecycle, and shared Parameter contracts.
 * :doc:`contract_workbench_information_architecture` — shared Contract Workbench navigation with typed Formula, Case, Runtime, Workflow, Mesh, Geometry, and Algorithm knowledge.
@@ -161,6 +166,8 @@ The existing reference library covers programming languages, build systems, para
    cmake_build_architecture
    verification_evidence_lifecycle
    runtime_architecture
+   gui_process_lifecycle
+   gui_runtime_platforms
    runtime_case_lifecycle
    database_architecture
    evolutionary_computation_architecture
@@ -173,6 +180,8 @@ The existing reference library covers programming languages, build systems, para
    run_result_reporting
    stl_geometry_generation
    stl_pipe_bend
+   stl_generic_surface_cutting
+   stl_geometry_processing_framework
    mesh_stl_geometry_pipeline
    stl_to_gmsh_sphere
    stl_to_gmsh_prolate_spheroid

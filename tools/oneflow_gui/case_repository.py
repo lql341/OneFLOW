@@ -8,6 +8,8 @@ from pathlib import Path
 from tools.mesh_cases import load_catalog, validate_case
 
 from .models import CaseDefinition, CaseImplementation
+from .implementation_selection import resolve_case_implementation
+from .executable_discovery import discover_geometry_executable
 
 
 def _case_dimension(entry: dict, case_directory: Path) -> int | None:
@@ -71,25 +73,37 @@ def load_cases(repository_root: Path) -> list[CaseDefinition]:
             CaseImplementation(
                 implementation_id=str(item["id"]),
                 kind=str(item["kind"]),
-                runner_script=(root / item["script"]).resolve(),
+                runner_script=(
+                    (root / item["script"]).resolve()
+                    if isinstance(item.get("script"), str) else None
+                ),
                 compiler_standard=item.get("compiler_standard"),
+                command=item.get("command"),
+                mesh_size=item.get("mesh_size"),
+                cut_inset_diameter_factor=item.get("cut_inset_diameter_factor"),
+                runner=str(item.get("runner") or "script"),
             )
             for item in raw_implementations
             if isinstance(item, dict)
             and isinstance(item.get("id"), str)
             and isinstance(item.get("kind"), str)
-            and isinstance(item.get("script"), str)
-        )
-        default_implementation = execution.get("default_implementation")
-        if implementations and default_implementation is None:
-            default_implementation = next(
-                (
-                    item["id"] for item in raw_implementations
-                    if isinstance(item, dict) and item.get("default")
-                    and isinstance(item.get("id"), str)
-                ),
-                implementations[0].implementation_id,
+            and (
+                isinstance(item.get("script"), str)
+                or (
+                    item.get("runner") == "native_cli"
+                    and isinstance(item.get("kind"), str)
+                    and isinstance(item.get("command"), str)
+                )
             )
+        )
+        # A Case with exactly one registered producer can select it
+        # automatically. Multiple producers must remain an explicit choice:
+        # neither catalog order nor a legacy "default" flag may silently
+        # select Python or C++.
+        default_implementation = (
+            next(iter(implementations)).implementation_id
+            if len(implementations) == 1 else None
+        )
         directory_parts = Path(entry["directory"]).parts
         workspace_relative_directory = (
             Path(*directory_parts[1:])
@@ -197,26 +211,66 @@ def build_case_command(
     implementation_id: str | None = None,
 ) -> tuple[str, ...]:
     """Build the selected implementation's runner command for one staged Case."""
-    selected_id = implementation_id or case.default_implementation
-    if case.implementations:
-        implementation = next(
-            (item for item in case.implementations if item.implementation_id == selected_id),
-            None,
-        )
-        if implementation is None:
-            raise ValueError(
-                f"{case.case_id}: unknown implementation {selected_id!r}"
-            )
+    selection = resolve_case_implementation(
+        case.case_id, case.implementations, implementation_id
+    )
+    if selection.implementation is not None:
+        implementation = selection.implementation
         if case.requires_gmsh and not gmsh_executable:
             raise ValueError(
                 f"{case.case_id}: Gmsh is required. Install Gmsh, add it to PATH, "
                 "or set GMSH_EXECUTABLE."
+            )
+        if implementation.runner == "native_cli":
+            if not implementation.command:
+                raise ValueError(
+                    f"{case.case_id}: native C++ CLI command is missing."
+                )
+            repository_root = next(
+                (
+                    parent for parent in case.case_directory.parents
+                    if (parent / "grid").is_dir() and (parent / "codes").is_dir()
+                ),
+                None,
+            )
+            if repository_root is None:
+                raise ValueError(
+                    f"{case.case_id}: cannot resolve the OneFLOW repository root."
+                )
+            arguments = [
+                str(discover_geometry_executable(repository_root)),
+                implementation.command,
+                "--case-directory", str(case_directory),
+            ]
+            if case.requires_gmsh:
+                if not gmsh_executable:
+                    raise ValueError(
+                        f"{case.case_id}: Gmsh is required. Install Gmsh, add it to PATH, "
+                        "or set GMSH_EXECUTABLE."
+                    )
+                arguments.extend(("--gmsh", str(gmsh_executable)))
+            if implementation.mesh_size is not None:
+                arguments.extend(("--mesh-size", str(implementation.mesh_size)))
+            if implementation.cut_inset_diameter_factor is not None:
+                arguments.extend((
+                    "--cut-inset-diameter-factor",
+                    str(implementation.cut_inset_diameter_factor),
+                ))
+            return tuple(arguments)
+        if implementation.runner_script is None:
+            raise ValueError(
+                f"{case.case_id}: implementation runner script is missing."
             )
         arguments = [
             python_executable, str(implementation.runner_script),
             "--case-directory", str(case_directory),
         ]
         if case.requires_gmsh:
+            if not gmsh_executable:
+                raise ValueError(
+                    f"{case.case_id}: Gmsh is required. Install Gmsh, add it to PATH, "
+                    "or set GMSH_EXECUTABLE."
+                )
             arguments.extend(("--gmsh", str(gmsh_executable)))
         return tuple(arguments)
     return build_python_case_command(

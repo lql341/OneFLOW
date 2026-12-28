@@ -12,6 +12,11 @@ import sys
 from pathlib import Path
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
+if str(REPOSITORY_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPOSITORY_ROOT))
+
+from tools.oneflow_gui.executable_discovery import executable_candidates
+from tools.oneflow_gui.user_data_paths import UserDataPaths
 NATIVE_CASES = {
     "2d/square/single_quad/cpp": ("2d/square/single_quad/cpp", "square.msh"),
     "2d/square/two_triangles/cpp": (
@@ -23,15 +28,15 @@ NATIVE_CASES = {
     "2d/square_2x2/cpp": ("2d/square_2x2/cpp", "square_2x2.msh"),
     "2d/two_square_cells/cpp": ("2d/two_square_cells/cpp", "two_square_cells.msh"),
     "2d/circle_external_flow/cpp": ("2d/circle_external_flow/cpp", "circle_external_flow.msh"),
-    "3d/cube/single_hex/cpp": ("3d/cube/single_hex/cpp", "cube_single_hex.msh"),
-    "3d/cube/six_tetrahedra/cpp": ("3d/cube/six_tetrahedra/cpp", "cube_six_tetrahedra.msh"),
-    "3d/cube/automatic_tetrahedra/cpp": ("3d/cube/automatic_tetrahedra/cpp", "cube_automatic_tetrahedra.msh"),
-    "3d/cylinder_internal_flow/automatic_tetrahedra/cpp": (
-        "3d/cylinder_internal_flow/automatic_tetrahedra/cpp",
+    "3d/fixtures/cube/single_hex/cpp": ("3d/fixtures/cube/single_hex/cpp", "cube_single_hex.msh"),
+    "3d/fixtures/cube/six_tetrahedra/cpp": ("3d/fixtures/cube/six_tetrahedra/cpp", "cube_six_tetrahedra.msh"),
+    "3d/fixtures/cube/automatic_tetrahedra/cpp": ("3d/fixtures/cube/automatic_tetrahedra/cpp", "cube_automatic_tetrahedra.msh"),
+    "3d/fixtures/cylinder_internal_flow/automatic_tetrahedra/cpp": (
+        "3d/fixtures/cylinder_internal_flow/automatic_tetrahedra/cpp",
         "cylinder_internal_flow_automatic_tetrahedra.msh",
     ),
-    "3d/prolate_spheroid/automatic_tetrahedra/cpp": (
-        "3d/prolate_spheroid/automatic_tetrahedra/cpp",
+    "3d/fixtures/prolate_spheroid/automatic_tetrahedra/cpp": (
+        "3d/fixtures/prolate_spheroid/automatic_tetrahedra/cpp",
         "prolate_spheroid_automatic_tetrahedra.msh",
     ),
 }
@@ -42,14 +47,14 @@ PYTHON_CASES = {
     "2d/two_square_cells/python": "2d/two_square_cells/python",
     "2d/circle_external_flow/python": "2d/circle_external_flow/python",
     "2d/channel_internal_flow/python": "2d/channel_internal_flow/python",
-    "3d/cube/single_hex/python": "3d/cube/single_hex/python",
-    "3d/cube/six_tetrahedra/python": "3d/cube/six_tetrahedra/python",
-    "3d/cube/automatic_tetrahedra/python": "3d/cube/automatic_tetrahedra/python",
-    "3d/prolate_spheroid/automatic_tetrahedra/python": (
-        "3d/prolate_spheroid/automatic_tetrahedra/python"
+    "3d/fixtures/cube/single_hex/python": "3d/fixtures/cube/single_hex/python",
+    "3d/fixtures/cube/six_tetrahedra/python": "3d/fixtures/cube/six_tetrahedra/python",
+    "3d/fixtures/cube/automatic_tetrahedra/python": "3d/fixtures/cube/automatic_tetrahedra/python",
+    "3d/fixtures/prolate_spheroid/automatic_tetrahedra/python": (
+        "3d/fixtures/prolate_spheroid/automatic_tetrahedra/python"
     ),
-    "3d/cylinder_internal_flow/automatic_tetrahedra/python": (
-        "3d/cylinder_internal_flow/automatic_tetrahedra/python"
+    "3d/fixtures/cylinder_internal_flow/automatic_tetrahedra/python": (
+        "3d/fixtures/cylinder_internal_flow/automatic_tetrahedra/python"
     ),
 }
 
@@ -59,8 +64,8 @@ REFINEMENT_LEVELS = {
     "fine": 0.10,
 }
 SPHERE_REFINEMENT_CASES = {
-    "cpp": "3d/sphere/automatic_tetrahedra/cpp",
-    "python": "3d/sphere/automatic_tetrahedra/python",
+    "cpp": "3d/fixtures/sphere/automatic_tetrahedra/cpp",
+    "python": "3d/fixtures/sphere/automatic_tetrahedra/python",
 }
 
 
@@ -71,20 +76,13 @@ def find_oneflow_executable(explicit: str | None) -> Path:
         if not path.is_file():
             raise FileNotFoundError(f"OneFLOW executable does not exist: {path}")
         return path
-    candidates = (
-        "build/bin/Debug/OneFLOW.exe",
-        "build/bin/Release/OneFLOW.exe",
-        "build/bin/OneFLOW.exe",
-        "build/bin/Debug/OneFLOW",
-        "build/bin/Release/OneFLOW",
-        "build/bin/OneFLOW",
-    )
-    for candidate in candidates:
-        path = REPOSITORY_ROOT / candidate
+    candidates = executable_candidates(REPOSITORY_ROOT)
+    for path in candidates:
         if path.is_file():
             return path
     raise FileNotFoundError(
-        "OneFLOW executable was not found; pass --oneflow-executable"
+        "OneFLOW executable was not found; pass --oneflow-executable "
+        "or set ONEFLOW_EXECUTABLE"
     )
 
 
@@ -245,7 +243,7 @@ def main() -> int:
     parser.add_argument(
         "--stage-root",
         type=Path,
-        default=Path.home() / ".oneflow/grid-development/stl-to-gmsh",
+        default=UserDataPaths.discover().stl_to_gmsh_staging,
         help="staging directory outside the source tree",
     )
     args = parser.parse_args()

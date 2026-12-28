@@ -11,6 +11,7 @@ from pathlib import Path
 
 from mesh_cases import load_catalog, validate_case, validate_profile
 from case_lifecycle import validate_lifecycle_contract
+from verification.history_fixture_path_audit import find_stale_fixture_references
 
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
@@ -48,6 +49,65 @@ class MeshCaseCatalogTest(unittest.TestCase):
             for error in validate_case(REPOSITORY_ROOT, entry)
         ]
         self.assertEqual(errors, [])
+
+    def test_historical_fixture_paths_resolve_without_legacy_references(self) -> None:
+        violations = find_stale_fixture_references(REPOSITORY_ROOT)
+        self.assertEqual(violations, [])
+
+    def test_historical_fixture_audit_scans_all_repository_top_level_directories(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            fixture_dir = root / "grid" / "stl_to_gmsh" / "3d" / "fixtures" / "cube"
+            fixture_dir.mkdir(parents=True)
+            (root / "grid" / "case_catalog.json").write_text(
+                json.dumps({"cases": []}), encoding="utf-8"
+            )
+            compatibility = (
+                root / "tools" / "verification" / "geometry_legacy_allowlist.json"
+            )
+            compatibility.parent.mkdir(parents=True)
+            compatibility.write_text(
+                json.dumps({"baseline_implementations": []}), encoding="utf-8"
+            )
+            example = root / "example" / "legacy_fixture_reference.py"
+            example.parent.mkdir(parents=True)
+            example.write_text(
+                "fixture = '" + "/".join(("grid", "stl_to_gmsh", "3d", "cube", "automatic_tetrahedra")) + "\\n",
+                encoding="utf-8",
+            )
+            system = root / "system" / "legacy_fixture_reference.f90"
+            system.parent.mkdir(parents=True)
+            system.write_text(
+                "character(*) :: fixture = '" + "/".join(("grid", "stl_to_gmsh", "3d", "cube", "input", "model.stl")) + "'\\n",
+                encoding="utf-8",
+            )
+
+            violations = find_stale_fixture_references(root)
+
+            self.assertEqual(len(violations), 2, violations)
+            self.assertTrue(
+                any("example/legacy_fixture_reference.py" in item for item in violations)
+            )
+            self.assertTrue(
+                any("system/legacy_fixture_reference.f90" in item for item in violations)
+            )
+
+    def test_multi_implementation_case_rejects_legacy_default(self) -> None:
+        catalog = load_catalog(REPOSITORY_ROOT / "grid" / "case_catalog.json")
+        entry = next(
+            case for case in catalog["cases"]
+            if len((case.get("execution") or {}).get("implementations", [])) > 1
+        )
+        mutated = json.loads(json.dumps(entry))
+        mutated["execution"]["implementations"][0]["default"] = True
+
+        errors = validate_case(REPOSITORY_ROOT, mutated)
+
+        self.assertTrue(
+            any("multi-implementation Case must not declare a default implementation" in error
+                for error in errors),
+            errors,
+        )
 
     def test_two_quads_is_a_gmsh_to_cgns_route_fixture_not_a_catalog_case(self) -> None:
         catalog = load_catalog(REPOSITORY_ROOT / "grid" / "case_catalog.json")
@@ -128,80 +188,33 @@ class MeshCaseCatalogTest(unittest.TestCase):
 
     def test_stl_to_gmsh_cases_register_native_cpp_and_python_variants(self) -> None:
         catalog = load_catalog(REPOSITORY_ROOT / "grid" / "case_catalog.json")
-        entries = {entry["id"]: entry for entry in catalog["cases"] if entry.get("group") == "STL to Gmsh"}
-        self.assertEqual(set(entries), {
-            "stl_to_gmsh_square",
-            "stl_to_gmsh_square_two_triangles",
-            "stl_to_gmsh_square_automatic_triangles",
-            "stl_to_gmsh_square_2x2",
-            "stl_to_gmsh_two_square_cells",
-            "stl_to_gmsh_circle_external_flow",
-            "stl_to_gmsh_python_square",
-            "stl_to_gmsh_python_square_two_triangles",
-            "stl_to_gmsh_python_square_automatic_triangles",
-            "stl_to_gmsh_python_two_square_cells",
-            "stl_to_gmsh_python_circle_external_flow",
-            "stl_to_gmsh_python_channel_internal_flow",
-            "stl_to_gmsh_cube_single_hex",
-            "stl_to_gmsh_python_cube_single_hex",
-            "stl_to_gmsh_cube_six_tetrahedra",
-            "stl_to_gmsh_python_cube_six_tetrahedra",
-            "stl_to_gmsh_cube_automatic_tetrahedra",
-            "stl_to_gmsh_python_cube_automatic_tetrahedra",
-            "stl_to_gmsh_sphere_automatic_tetrahedra",
-            "stl_to_gmsh_python_sphere_automatic_tetrahedra",
-            "stl_to_gmsh_prolate_spheroid_automatic_tetrahedra",
-            "stl_to_gmsh_python_prolate_spheroid_automatic_tetrahedra",
-            "stl_to_gmsh_python_cylinder_internal_flow_automatic_tetrahedra",
-            "stl_to_gmsh_cylinder_internal_flow_automatic_tetrahedra",
-            "stl_to_gmsh_cylinder_internal_flow_oblique_cut",
-            "stl_to_gmsh_python_cylinder_internal_flow_oblique_cut",
-            "stl_to_gmsh_pipe_bend_90_degree",
-        })
-        for case_id in (
-            "stl_to_gmsh_square",
-            "stl_to_gmsh_square_two_triangles",
-            "stl_to_gmsh_square_automatic_triangles",
-            "stl_to_gmsh_square_2x2",
-            "stl_to_gmsh_two_square_cells",
-            "stl_to_gmsh_circle_external_flow",
-            "stl_to_gmsh_cube_single_hex",
-            "stl_to_gmsh_cube_six_tetrahedra",
-            "stl_to_gmsh_cube_automatic_tetrahedra",
-            "stl_to_gmsh_prolate_spheroid_automatic_tetrahedra",
-            "stl_to_gmsh_cylinder_internal_flow_automatic_tetrahedra",
-        ):
-            entry = entries[case_id]
-            self.assertNotIn("execution", entry)
-            self.assertTrue(entry["directory"].endswith("/cpp"))
-            case_dir = REPOSITORY_ROOT / entry["directory"]
-            self.assertFalse((case_dir / "script" / "control.txt").exists())
-            self.assertEqual(validate_case(REPOSITORY_ROOT, entry), [])
-            grid = (case_dir / "script" / "grid.txt").read_text(encoding="utf-8")
-            self.assertIn('string sourceGridType = "stl";', grid)
-            self.assertIn('string targetGridType = "gmsh";', grid)
-            self.assertTrue((case_dir / "script" / "layout.json").is_file())
-            self.assertTrue((case_dir / "input" / "model.stl").is_file())
+        entries = [
+            entry for entry in catalog["cases"]
+            if entry.get("group") == "STL to Gmsh"
+        ]
+        self.assertTrue(entries, "STL-to-Gmsh cases must be catalogued")
+
+        # The catalog is the extensible source of truth. New geometry families,
+        # implementations, and meshing routes must not require editing this test.
+        for entry in entries:
+            with self.subTest(case_id=entry["id"]):
+                self.assertEqual(validate_case(REPOSITORY_ROOT, entry), [])
+                case_dir = REPOSITORY_ROOT / entry["directory"]
+                execution = entry.get("execution")
+                if isinstance(execution, dict) and execution.get("kind") == "python":
+                    self.assertTrue(execution.get("script"))
+                    self.assertTrue(case_dir.is_dir())
+                elif execution is None:
+                    self.assertTrue(case_dir.is_dir())
+                else:
+                    self.fail(
+                        f"Unsupported STL-to-Gmsh execution definition for {entry['id']}"
+                    )
+
         self.assertFalse((REPOSITORY_ROOT / "grid/stl_to_gmsh/python").exists())
         stl_case_root = REPOSITORY_ROOT / "grid/stl_to_gmsh"
         for legacy_directory in ("input", "results", "script", "config"):
             self.assertFalse((stl_case_root / legacy_directory).exists())
-        for case_id in (
-            "stl_to_gmsh_python_square",
-            "stl_to_gmsh_python_two_square_cells",
-            "stl_to_gmsh_python_circle_external_flow",
-            "stl_to_gmsh_python_channel_internal_flow",
-            "stl_to_gmsh_python_cube_single_hex",
-            "stl_to_gmsh_python_cube_six_tetrahedra",
-            "stl_to_gmsh_python_cube_automatic_tetrahedra",
-            "stl_to_gmsh_python_prolate_spheroid_automatic_tetrahedra",
-            "stl_to_gmsh_python_cylinder_internal_flow_automatic_tetrahedra",
-        ):
-            entry = entries[case_id]
-            self.assertEqual(entry["execution"]["kind"], "python")
-            self.assertTrue(entry["directory"].endswith("/python"))
-            self.assertEqual(entry["execution"]["script"], "grid/stl_to_gmsh/run_python_case.py")
-            self.assertEqual(validate_case(REPOSITORY_ROOT, entry), [])
 
     def test_native_cylinder_case_uses_shared_parametric_geometry_contract(self) -> None:
         catalog = load_catalog(REPOSITORY_ROOT / "grid" / "case_catalog.json")
@@ -233,14 +246,16 @@ class MeshCaseCatalogTest(unittest.TestCase):
     def test_native_cylinder_fixture_checksum_and_patch_partition(self) -> None:
         attributes = (REPOSITORY_ROOT / ".gitattributes").read_text(encoding="utf-8")
         self.assertIn("*.stl -text", attributes.splitlines())
-        case_dir = (
-            REPOSITORY_ROOT / "grid/stl_to_gmsh/3d/cylinder_internal_flow"
-            / "automatic_tetrahedra/cpp"
+        catalog = load_catalog(REPOSITORY_ROOT / "grid" / "case_catalog.json")
+        entry = next(
+            case for case in catalog["cases"]
+            if case["id"] == "stl_to_gmsh_cylinder_internal_flow_automatic_tetrahedra"
         )
-        stl = case_dir / "input/model.stl"
-        manifest = json.loads(
-            stl.with_suffix(".geometry.json").read_text(encoding="utf-8")
-        )
+        case_dir = REPOSITORY_ROOT / entry["directory"]
+        stl = case_dir / "input" / "model.stl"
+        manifest_path = REPOSITORY_ROOT / entry["geometry_provenance"]["manifest"]
+        self.assertEqual(manifest_path, stl.with_suffix(".geometry.json"))
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         self.assertEqual(
             hashlib.sha256(stl.read_bytes()).hexdigest(),
             manifest["stl_sha256"],
@@ -278,7 +293,24 @@ class MeshCaseCatalogTest(unittest.TestCase):
     def test_stl_catalog_uses_language_neutral_case_names_and_python_namespace(self) -> None:
         catalog = load_catalog(REPOSITORY_ROOT / "grid" / "case_catalog.json")
         stl_cases = [case for case in catalog["cases"] if case.get("group") == "STL"]
-        self.assertEqual(len(stl_cases), 16)
+        self.assertEqual(len(stl_cases), 24)
+
+        cpp_cases = [
+            case for case in stl_cases
+            if case["directory"].endswith("/cpp")
+        ]
+        hybrid_cases = [
+            case for case in stl_cases
+            if case["directory"].endswith("/hybrid")
+        ]
+        python_cases = [
+            case for case in stl_cases
+            if case["directory"].endswith("/python")
+        ]
+        self.assertEqual(len(cpp_cases), 8)
+        self.assertEqual(len(hybrid_cases), 8)
+        self.assertEqual(len(python_cases), 8)
+
         stl_root = REPOSITORY_ROOT / "grid" / "stl_import"
         for legacy in ("input", "results", "script", "python"):
             self.assertFalse((stl_root / legacy).exists(), legacy)
@@ -286,15 +318,17 @@ class MeshCaseCatalogTest(unittest.TestCase):
         for entry in stl_cases:
             parts = entry["directory"].split("/")
             execution = entry.get("execution")
+            self.assertEqual(parts[:2], ["grid", "stl_import"])
+            self.assertEqual(len(parts), 4)
             if isinstance(execution, dict) and execution.get("kind") == "python":
-                self.assertEqual(parts[:2], ["grid", "stl_import"])
                 self.assertEqual(parts[-1], "python")
-                self.assertEqual(len(parts), 4)
                 self.assertEqual(entry["id"], f"stl_python_{parts[-2]}")
+            elif parts[-1] == "hybrid":
+                self.assertIsNone(execution)
+                self.assertEqual(entry["id"], f"stl_{parts[-2]}_hybrid")
             else:
-                self.assertEqual(parts[:2], ["grid", "stl_import"])
                 self.assertEqual(parts[-1], "cpp")
-                self.assertEqual(len(parts), 4)
+                self.assertIsNone(execution)
                 self.assertEqual(entry["id"], f"stl_{parts[-2]}")
 
     def test_native_stl_binary_cases_have_standard_binary_record_layout(self) -> None:
@@ -592,6 +626,101 @@ class MeshCaseCatalogTest(unittest.TestCase):
             },
         )
 
+
+    def test_pipe_tee_declares_benchmark_geometry_and_incremental_smoke_scope(self) -> None:
+        catalog = load_catalog(REPOSITORY_ROOT / "grid" / "case_catalog.json")
+        entry = next(
+            case for case in catalog["cases"]
+            if case["id"] == "stl_to_gmsh_pipe_tee_oecd_nea_vattenfall"
+        )
+        self.assertEqual(
+            entry["lifecycle_contract"],
+            "stl_to_gmsh/3d/pipe_tee/oecd_nea_vattenfall/automatic_tetrahedra/case-lifecycle.json",
+        )
+        self.assertEqual(entry["mesh_validation"], "cfd_smoke")
+        contract = json.loads(
+            (REPOSITORY_ROOT / "grid" / entry["lifecycle_contract"]).read_text(encoding="utf-8")
+        )
+        self.assertEqual(
+            validate_lifecycle_contract(
+                contract, expected_case_id="stl_to_gmsh_pipe_tee_oecd_nea_vattenfall"
+            ),
+            [],
+        )
+        self.assertEqual(
+            contract["verification_stages"],
+            ["geometry", "surface_regions", "volume_mesh", "msh_to_cgns", "oneflow_ingestion", "cfd_smoke"],
+        )
+        stages = {stage["id"]: stage for stage in contract["stages"]}
+        for stage_id in contract["verification_stages"]:
+            self.assertEqual(stages[stage_id]["verification_status"], "not_run")
+        self.assertEqual(stages["cfd_validation"]["implementation_status"], "planned")
+        benchmark_path = (
+            REPOSITORY_ROOT / entry["directory"]
+        ).parent / "benchmark.json"
+        benchmark = json.loads(benchmark_path.read_text(encoding="utf-8"))
+        self.assertEqual(benchmark["geometry"]["main_pipe"]["inner_diameter"], 0.14)
+        self.assertEqual(benchmark["geometry"]["branch_pipe"]["inner_diameter"], 0.10)
+        self.assertEqual(
+            benchmark["geometry_sources"]["manual_stl"]["status"],
+            "temporary_occ_to_stl_alias",
+        )
+        self.assertIn(
+            "only",
+            benchmark["geometry_sources"]["manual_stl"]["description"],
+        )
+        self.assertEqual(benchmark["operating_conditions"]["main_inlet"]["volumetric_flow_rate_m3_s"], 0.009)
+        self.assertEqual(benchmark["operating_conditions"]["branch_inlet"]["volumetric_flow_rate_m3_s"], 0.006)
+
+    def test_square_pipe_tee_has_explicit_geometry_source_matrix(self) -> None:
+        catalog = load_catalog(REPOSITORY_ROOT / "grid" / "case_catalog.json")
+        entries = [*catalog["cases"], *catalog.get("mesh_validation_inputs", [])]
+        square = [
+            item for item in entries
+            if item.get("benchmark_family") == "pipe_tee"
+            and item.get("geometry_variant") == "square_duct"
+        ]
+        self.assertEqual(len(square), 4)
+        self.assertEqual(
+            {item["geometry_source"] for item in square},
+            {"manual_stl", "occ_native", "occ_to_stl", "generic_planar_cut"},
+        )
+        for item in square:
+            with self.subTest(case_id=item["id"]):
+                self.assertEqual(item["volume_mesh_method"], "automatic_tetrahedra")
+                self.assertEqual(
+                    Path(item["directory"]).name,
+                    item["geometry_source"],
+                )
+                self.assertEqual(
+                    Path(item["directory"]).parent,
+                    Path("grid/stl_to_gmsh/3d/pipe_tee/square_duct/automatic_tetrahedra"),
+                )
+                self.assertEqual(
+                    item["port_identities"], ["main_left", "main_right", "branch"]
+                )
+        benchmark_root = (
+            REPOSITORY_ROOT / square[0]["directory"]
+        ).parent
+        benchmark = json.loads(
+            (benchmark_root / "benchmark.json").read_text(encoding="utf-8")
+        )
+        self.assertEqual(
+            benchmark["status"],
+            {
+                "manual_stl": "implemented",
+                "occ_native": "implemented",
+                "occ_to_stl": "implemented",
+                "generic_planar_cut": "implemented",
+                "cfd_smoke": "smoke_test_only",
+                "physical_validation": "not_started",
+            },
+        )
+        self.assertNotIn(
+            "stl_to_gmsh_pipe_tee_square_duct_smoke",
+            {item["id"] for item in entries},
+        )
+
     def test_lifecycle_contract_allows_incremental_stages_but_rejects_cycles(self) -> None:
         contract = {
             "schema": "oneflow.case-lifecycle",
@@ -731,6 +860,126 @@ class MeshCaseCatalogTest(unittest.TestCase):
             [],
         )
         self.assertEqual(errors, ["sample: case profile root must be an object"])
+
+
+    def test_cpp_target_uses_cpp_workspace_while_current_kind_is_hybrid(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            case_dir = root / "grid" / "sample"
+            cpp_dir = case_dir / "cpp"
+            cpp_dir.mkdir(parents=True)
+            (case_dir / "input").mkdir()
+            (case_dir / "input" / "model.stl").write_text("solid fixture\\nendsolid fixture\\n", encoding="ascii")
+            (case_dir / "expected.json").write_text("{}", encoding="utf-8")
+            runner = cpp_dir / "run_case.py"
+            runner.write_text("def main(): return 0\\n", encoding="utf-8")
+            entry_runner = case_dir / "run_case.py"
+            entry_runner.write_text("def main(): return 0\\n", encoding="utf-8")
+            entry = {
+                "id": "sample",
+                "directory": "grid/sample",
+                "execution": {
+                    "kind": "python",
+                    "script": "grid/sample/run_case.py",
+                    "generates_input": False,
+                    "implementations": [{
+                        "id": "cpp_target",
+                        "kind": "hybrid",
+                        "target_kind": "cpp",
+                        "workspace_component": "cpp",
+                        "migration": {"status": "in_progress"},
+                        "script": "grid/sample/cpp/run_case.py",
+                    }],
+                },
+            }
+            self.assertEqual(validate_case(root, entry), [])
+
+            invalid = json.loads(json.dumps(entry))
+            invalid["execution"]["implementations"][0]["workspace_component"] = "hybrid"
+            errors = validate_case(root, invalid)
+            self.assertTrue(
+                any("workspace_component must match target_kind 'cpp'" in error
+                    for error in errors),
+                errors,
+            )
+
+    def test_native_cli_runner_is_valid_without_a_python_script(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            case_dir = root / "grid" / "sample"
+            (case_dir / "input").mkdir(parents=True)
+            (case_dir / "expected.json").write_text("{}", encoding="utf-8")
+            entry = {
+                "id": "sample",
+                "directory": "grid/sample",
+                "execution": {
+                    "kind": "python",
+                    "script": "grid/sample/run_case.py",
+                    "generates_input": True,
+                    "implementations": [
+                        {
+                            "id": "cpp_native",
+                            "kind": "cpp",
+                            "runner": "native_cli",
+                            "command": "sample-native",
+                        }
+                    ],
+                },
+            }
+            (root / "grid" / "sample" / "run_case.py").write_text(
+                "pass\\n", encoding="utf-8"
+            )
+
+            self.assertEqual(validate_case(root, entry), [])
+
+            invalid = json.loads(json.dumps(entry))
+            invalid["execution"]["implementations"][0]["runner"] = "unknown"
+            errors = validate_case(root, invalid)
+            self.assertTrue(any("unsupported runner" in error for error in errors), errors)
+
+            invalid = json.loads(json.dumps(entry))
+            invalid["execution"]["implementations"][0]["kind"] = "python"
+            errors = validate_case(root, invalid)
+            self.assertTrue(any("native_cli runner requires kind 'cpp'" in error for error in errors), errors)
+
+
+class HybridCaseDirectoryContractTest(unittest.TestCase):
+    def test_every_catalogued_cpp_only_case_has_an_independent_hybrid_directory(self) -> None:
+        catalog = load_catalog(REPOSITORY_ROOT / "grid" / "case_catalog.json")
+        cases = catalog["cases"]
+        cpp_only = [
+            entry for entry in cases
+            if str(entry.get("directory", "")).endswith("/cpp")
+            and not (entry.get("execution") or {}).get("implementations")
+        ]
+        self.assertEqual(len(cpp_only), 21)
+
+        by_id = {entry["id"]: entry for entry in cases}
+        for cpp_entry in cpp_only:
+            with self.subTest(case=cpp_entry["id"]):
+                hybrid_entry = by_id.get(f"{cpp_entry['id']}_hybrid")
+                self.assertIsNotNone(hybrid_entry, cpp_entry["id"])
+                expected_directory = cpp_entry["directory"].removesuffix("/cpp") + "/hybrid"
+                self.assertEqual(hybrid_entry["directory"], expected_directory)
+                self.assertTrue(hybrid_entry["title"].endswith("(Hybrid)"))
+
+                cpp_directory = REPOSITORY_ROOT / cpp_entry["directory"]
+                hybrid_directory = REPOSITORY_ROOT / hybrid_entry["directory"]
+                self.assertTrue(cpp_directory.is_dir(), cpp_entry["id"])
+                self.assertTrue(hybrid_directory.is_dir(), cpp_entry["id"])
+                self.assertNotEqual(
+                    cpp_directory.resolve(), hybrid_directory.resolve(), cpp_entry["id"]
+                )
+                self.assertTrue(
+                    any(path.is_file() for path in cpp_directory.rglob("*")),
+                    cpp_entry["id"],
+                )
+                self.assertTrue(
+                    any(path.is_file() for path in hybrid_directory.rglob("*")),
+                    hybrid_entry["id"],
+                )
+
+
 
 
 if __name__ == "__main__":

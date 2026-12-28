@@ -1,19 +1,17 @@
 """Workbench page for cutting arbitrary closed STL shells by two planes."""
 from __future__ import annotations
 
-import os
-import shlex
-import subprocess
 import sys
 from pathlib import Path
 
 from PySide6.QtCore import QProcess
 from PySide6.QtGui import QTextCursor
 from PySide6.QtWidgets import (
-    QDialog, QFileDialog, QFormLayout, QHBoxLayout, QLabel, QLineEdit,
+    QCheckBox, QDialog, QFileDialog, QFormLayout, QHBoxLayout, QLabel, QLineEdit,
     QMessageBox, QPlainTextEdit, QPushButton, QVBoxLayout,
 )
 from grid.stl_to_gmsh.generate_volume_mesh import DEFAULT_SPHERE_STL
+from .command_line import format_command_arguments
 from .user_data_paths import UserDataPaths
 
 
@@ -36,10 +34,13 @@ class GenericSurfaceCutDialog(QDialog):
         heading.setStyleSheet("font-size: 22px; font-weight: 650;")
         root.addWidget(heading)
         description = QLabel(
-            "Treat the STL as an unknown triangulated surface. No cylinder, pipe, "
-            "radius, centerline or analytic geometry definition is used. Define two "
-            "cutting planes by a point and normal; the retained shell is capped at "
-            "both ends. The first version requires one simple closed loop per plane."
+            "Treat the STL as an unknown triangulated surface. The input file is never "
+            "modified. Define two cutting planes by a point and normal; each new cut "
+            "face is labelled inflow/outflow by its configured role, independently of "
+            "the original end-cap locations. The retained shell is capped by default "
+            "for CFD; cap generation can be disabled to export an open surface. These "
+            "are provisional mesh-region labels, not final CFD boundary conditions. "
+            "One simple closed loop per plane is required."
         )
         description.setWordWrap(True)
         root.addWidget(description)
@@ -47,7 +48,7 @@ class GenericSurfaceCutDialog(QDialog):
         form = QFormLayout()
         self.input_stl = QLineEdit()
         cylinder = (
-            self._repository_root / "grid" / "stl_to_gmsh" / "3d"
+            self._repository_root / "grid" / "stl_to_gmsh" / "3d" / "fixtures"
             / "cylinder_internal_flow" / "automatic_tetrahedra" / "python"
             / "input" / "model.stl"
         )
@@ -63,12 +64,16 @@ class GenericSurfaceCutDialog(QDialog):
         self.inlet_normal = self._line("1, 0, 0")
         self.outlet_point = self._line("1.5, 0, 0")
         self.outlet_normal = self._line("1, 0, 0")
+        self.generate_caps = QCheckBox("Generate end caps (recommended for CFD volume meshing)")
+        self.generate_caps.setObjectName("generateSurfaceCaps")
+        self.generate_caps.setChecked(True)
         self.tolerance = self._line("1e-8")
         form.addRow("Inlet plane point (x, y, z)", self.inlet_point)
         form.addRow("Inlet plane normal", self.inlet_normal)
         form.addRow("Outlet plane point (x, y, z)", self.outlet_point)
         form.addRow("Outlet plane normal", self.outlet_normal)
         form.addRow("Geometric tolerance", self.tolerance)
+        form.addRow("Boundary reconstruction", self.generate_caps)
 
         default_output = UserDataPaths.discover().mesh_generation / "generic_surface_cut" / Path(self.input_stl.text()).stem
         self.output_directory = self._line(str(default_output))
@@ -107,6 +112,7 @@ class GenericSurfaceCutDialog(QDialog):
         close = QPushButton("Close")
         close.clicked.connect(self.accept)
         root.addWidget(close)
+        self.generate_caps.toggled.connect(self._refresh)
         for widget in (
             self.input_stl, self.inlet_point, self.inlet_normal,
             self.outlet_point, self.outlet_normal, self.tolerance,
@@ -159,11 +165,13 @@ class GenericSurfaceCutDialog(QDialog):
             "--outlet-normal", *map(str, outlet_normal),
             "--tolerance", str(tolerance),
         ]
+        if not self.generate_caps.isChecked():
+            script_args.append("--no-generate-caps")
         return script_args
 
     def _command(self) -> str:
         command = [sys.executable, *self._arguments()]
-        return subprocess.list2cmdline(command) if os.name == "nt" else shlex.join(command)
+        return format_command_arguments(command)
 
     def _refresh(self, *_args) -> None:
         try:
@@ -198,7 +206,8 @@ class GenericSurfaceCutDialog(QDialog):
         self.output_view.clear()
         self.open_gmsh_button.setEnabled(False)
         self.cut_button.setEnabled(False)
-        self.status.setText("Reading STL triangles, clipping both planes and capping the loops...")
+        operation = "capping the loops" if self.generate_caps.isChecked() else "leaving new cut loops open"
+        self.status.setText(f"Reading STL triangles, clipping both planes and {operation}...")
         self._process.start(sys.executable, args)
 
     def _read_output(self) -> None:
@@ -212,9 +221,13 @@ class GenericSurfaceCutDialog(QDialog):
         self._read_output()
         self.cut_button.setEnabled(True)
         closed = Path(self.output_directory.text()).expanduser() / "closed_surface.stl"
+        open_surface = Path(self.output_directory.text()).expanduser() / "cut_surface.stl"
         if exit_code == 0 and closed.is_file():
             self.open_gmsh_button.setEnabled(True)
-            self.status.setText("Generic STL cutting succeeded. Four STL artifacts and the report were written.")
+            self.status.setText("Generic STL cutting succeeded. Closed shell, named regions and report were written.")
+        elif exit_code == 0 and open_surface.is_file():
+            self.open_gmsh_button.setEnabled(False)
+            self.status.setText("Open surface exported. It is not eligible for volume meshing until its cut boundaries are capped.")
         else:
             self.open_gmsh_button.setEnabled(False)
             self.status.setText(f"Generic STL cutting failed (exit code {exit_code}).")

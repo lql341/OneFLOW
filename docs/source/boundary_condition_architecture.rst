@@ -88,7 +88,8 @@ identity; the mapping selects a coarse CGNS type.
    * - Gmsh Physical Group aliases
      - CGNS BCType_t
      - Meaning and limitation
-   * - Inlet, Inflow, VelocityInlet, MassFlowInlet, PressureInlet
+   * - Inlet, Inflow, VelocityInlet, MassFlowInlet, PressureInlet,
+       MainInflow, BranchInflow, MainInlet, BranchInlet
      - BCInflow (9)
      - Generic inflow. Alias spelling does not encode prescribed state variables.
    * - Outlet, Outflow, PressureOutlet
@@ -335,8 +336,8 @@ References
 * CGNS SIDS: https://cgns.github.io/CGNS_docs_current/sids/
 * CGNS Mid-Level Library: https://cgns.github.io/CGNS_docs_current/midlevel/
 * Gmsh Reference Manual: https://gmsh.info/doc/texinfo/gmsh.html
-* Implementation: codes/geometry/src/Boundary.cpp,
-  codes/geometry/src/GridConversion.cpp
+* Implementation: codes/geometry/core/src/Boundary.cpp,
+  codes/geometry/core/src/GridConversion.cpp
 * mesh_architecture
 * mesh_to_cfd_validation
 * contract_workbench_information_architecture

@@ -1,46 +1,56 @@
-# MeshSnapshot contract
+# Mesh contracts
 
-This package defines and validates the first version of the format-neutral
-**interchange manifest** for mesh data. It is a tooling-side contract, not the
-production C++ mesh container and not a replacement for OneFLOW's runtime
-topology.
+See [GEOMETRY_ARCHITECTURE.md](GEOMETRY_ARCHITECTURE.md) for the current implementation boundary and deferred extension points, including multi-segment composition and topology-changing transitions.
 
-The initial contract covers:
+This package defines tooling-side, format-neutral contracts for geometry and
+mesh interchange. These contracts do not replace production C++ Mesh Core
+types and do not claim that a file has been meshed or solved.
 
-- positive, stable node and cell IDs (source IDs need not be contiguous);
-- coordinates with an explicit spatial dimension and finite numeric values;
-- ordered cell-to-node connectivity with a declared element type and matching topological dimension;
-- ordered face-to-node connectivity with explicit owner and optional neighbour cell IDs;
-- named region groups referencing cells, and boundary/interface groups referencing faces, with explicit dimensions;
-- source-format provenance.
+## Pipe Geometry Family
 
-Connectivity order is preserved as supplied. The validator does not reorder
-nodes, infer orientation, calculate face adjacency, verify geometric quality,
-or prove physical boundary semantics. Face records preserve the supplied node order and owner/neighbour relationship.
-The validator does not yet prove that face orientation is consistent with the
-solver convention, that every cell face is present exactly once, or that a
-boundary face is geometrically closed. It also does not map Gmsh Physical Groups
-to OneFLOW boundary conditions; it only validates the neutral group membership
-contract.
+`pipe_geometry.py` defines the shared version 1 pipe-geometry contract.
+Centerlines and cross-sections are independent: supported centerlines include
+straight segments, planar circular arcs and polylines; supported sections
+include circular and rectangular profiles. The lower-level swept-surface
+kernel also accepts ordered simple polygon boundaries, including concave
+profiles. A section's frame origin is a placement reference only: it is not
+assumed to be the area centroid, vertex average, or even a point inside the
+section. Geometry adapters must preserve that distinction when converting
+legacy centered-radius/width-height inputs. A piecewise profile is stationed
+by cumulative centerline arc length, not by a global coordinate or an
+assumption that the pipe is straight.
 
-Run the contract tests from the repository root:
+Circular profiles retain the existing `station_radius_pairs` representation
+for compatibility. Rectangular profiles use
+`station_width_height_pairs`, with rows
+`[arc_length, width, height]`. Constant rectangular profiles use
+`width` and `height`. Positive dimensions, strictly increasing stations,
+and full centerline-length coverage are validated. Parametric centerlines
+whose length is not analytically available defer profile extent validation to
+their geometry adapter.
 
-```bash
-python -m unittest tools.mesh_contracts.test_snapshot -v
-```
+The S-bend and variable-diameter examples remain valid under the same
+contract. `pipe_c_bend_rectangular_diffuser.json` adds a 90-degree C-bend
+with a 2:1 linear width expansion and fixed height. For general polygon sections, cap triangulation is boundary-based rather than
+center-fan-based. Self-intersecting boundaries are rejected. Multiple boundary
+rings and holes require an explicit ring-aware profile representation and are
+not yet supported by the current single-perimeter sweep API; they must not be
+flattened into a fake single loop. The contract describes
+geometry and workflow intent; it does not itself construct geometry, infer
+port locations, prove surface closure, validate transported frame continuity,
+run Gmsh, convert CGNS or execute OneFLOW.
 
-The next production step is to implement a C++ value snapshot from the runtime
-mesh and adapt Gmsh / Plot3D / SU2 readers to this contract without exposing
-format-specific types in Mesh Core.
+Base geometry-construction methods are `occ_native`, `occ_to_stl`, and
+`manual_stl`. `generic_planar_cut` is implemented by a reusable, blind-input
+surface operation. A case may expose it as a peer geometry-to-mesh route only
+when it owns an independent source shell, route workspace, runner and report;
+the cutter itself remains geometry-agnostic and does not become the source
+geometry's provenance.
 
+Run focused tests from the repository root:
 
-## Inspect in the GUI
+    python -m unittest tools.mesh_contracts.test_pipe_geometry -v
 
-Open **Contract Workbench -> Mesh -> Open MeshSnapshot JSON...** and select
-`examples/square_snapshot.json`. The fixture contains four nodes, two
-triangles, five explicit faces, one region and one boundary group. It is a
-small contract/UI fixture, not a Gmsh conversion result and not a production
-Mesh Core export.
+## MeshSnapshot contract
 
-The GUI reports MeshSnapshot validation separately from conversion execution.
-Loading this fixture must not mark any converter as executed.
+See `snapshot.py` and `test_snapshot.py` for the mesh interchange manifest.

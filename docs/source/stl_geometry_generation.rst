@@ -31,7 +31,7 @@ The GUI entry is Mesh Generation -> Generate STL Geometry. User-generated STL
 variants and their companion .geometry.json manifests are written to the user
 workspace, not to the source tree. The canonical internal-flow cylinder is now
 also a version-controlled standard asset under
-grid/stl_to_gmsh/3d/cylinder_internal_flow/automatic_tetrahedra, following the
+grid/stl_to_gmsh/3d/fixtures/cylinder_internal_flow/automatic_tetrahedra, following the
 same Case-database convention as the cube and sphere. Native C++ and Python
 reference Cases share the same analytic asset ID, dimensions and patch-index
 contract. Their STL files use separate ASCII/binary serializations with
@@ -76,6 +76,35 @@ been created.
 Geometry parameters define the STL surface. Gmsh mesh-size parameters define
 the volume mesh. Keep these controls independent so mesh-refinement studies
 can reuse exactly the same STL input.
+
+Shared C++ swept-surface construction
+--------------------------------------
+
+The reusable native surface builder is exposed by
+``codes/geometry/stl/include/StlSurfaceSweep.h`` and implemented in
+``codes/geometry/stl/src/StlSurfaceSweep.cpp``. It accepts an ordered list
+of stations. Each station supplies a 3-D center and local frame together with
+a 2-D cross-section profile. Corresponding profile vertices are lofted
+between stations, so profile coordinates may vary along the path while the
+vertex correspondence remains explicit.
+
+The current contract deliberately supports strictly convex, counter-clockwise
+profiles with the same number and ordering of vertices at every station.
+Optional end caps use a centroid fan, which is valid for these convex profiles.
+It does not infer profile correspondence, triangulate arbitrary concave
+profiles, repair self-intersections, or choose a path frame from a centerline.
+Those responsibilities must be explicit in a geometry-specific adapter or a
+future separately tested service. Semantic triangle labels are returned
+alongside the STL triangles; the builder does not encode region identity in
+STL itself.
+
+This service is intended to be shared by straight and curved ducts, including
+variable-section sweeps. The first tests cover a rectangular section changing
+dimensions along a straight path, open surfaces without caps, semantic region
+counts, and rejection of invalid profile correspondence and winding. The
+existing 90-degree pipe-bend C++ producer remains an independent reference
+implementation until a follow-up change routes it through this shared service
+and compares its geometry-level invariants against the Python reference.
 
 Current asset provenance
 ------------------------
@@ -275,6 +304,6 @@ Related mesh cases
 * :doc:`stl_to_gmsh_3d` — 3-D closed-shell volume meshing and acceptance limits.
 * :doc:`stl_to_gmsh_sphere` — current unit-sphere Case.
 * :doc:`stl_to_gmsh_prolate_spheroid` — current 6:1 spheroid Case.
-* `grid/stl_to_gmsh/3d/cylinder_internal_flow/automatic_tetrahedra/README.md` — canonical internal-flow cylinder asset and reference Case.
+* `grid/stl_to_gmsh/3d/fixtures/cylinder_internal_flow/automatic_tetrahedra/README.md` — canonical internal-flow cylinder asset and reference Case.
 * :doc:`stl_pipe_bend` — first curved-pipe geometry asset and its current verification boundary.
 * :doc:`stl_to_gmsh_commands` — direct closed-STL-to-volume-mesh command.

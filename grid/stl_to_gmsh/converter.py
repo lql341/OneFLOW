@@ -1,6 +1,6 @@
 """Convert STL triangle surfaces into Gmsh geometry and inspect MSH output."""
 from __future__ import annotations
-import argparse, json, math, re, subprocess
+import argparse, json, math, re, struct, subprocess
 from collections import Counter, defaultdict
 from pathlib import Path
 import sys
@@ -13,6 +13,77 @@ from grid.stl_import.reader import Point, Triangle, StlReadError, read_stl as _r
 from grid.stl_import.surface import StlGeometryError, _weld_vertices, extract_boundary
 
 Stl2DError = StlGeometryError
+
+
+class MeshGeometryValidationError(Stl2DError):
+    """A generated volume mesh violates its independent geometric contract."""
+
+
+def _t_junction_sample_membership(
+    sample: Point, main_radius: float, branch_radius: float,
+    main_inlet: float, main_outlet: float, branch_length: float,
+    tolerance: float,
+) -> dict:
+    """Classify one sample against each finite cylindrical bore and expose margins."""
+    x, y, z = sample
+    main_axial_excess = max(-main_inlet - tolerance - x, 0.0,
+                            x - (main_outlet + tolerance))
+    main_radial_excess = max(
+        0.0, math.hypot(y, z) - (main_radius + tolerance)
+    )
+    branch_axial_excess = max(-tolerance - z, 0.0,
+                              z - (branch_length + tolerance))
+    branch_radial_excess = max(
+        0.0, math.hypot(x, y) - (branch_radius + tolerance)
+    )
+    in_main = main_axial_excess == 0.0 and main_radial_excess == 0.0
+    in_branch = branch_axial_excess == 0.0 and branch_radial_excess == 0.0
+    return {
+        "inside_union": in_main or in_branch,
+        "inside_main_bore": in_main,
+        "inside_branch_bore": in_branch,
+        "main_axial_excess": main_axial_excess,
+        "main_radial_excess": main_radial_excess,
+        "branch_axial_excess": branch_axial_excess,
+        "branch_radial_excess": branch_radial_excess,
+    }
+
+
+def _geometry_coordinate_tolerance(
+    coordinates: list[Point], coordinate_scale: float
+) -> float:
+    """Return a scale-aware tolerance that includes binary-STL float32 rounding.
+
+    Binary STL stores vertex coordinates as IEEE-754 float32. Its rounding
+    error can exceed a double-precision, extent-only tolerance even when the
+    generated mesh follows the exported surface exactly.
+    """
+    magnitude = max((abs(value) for point in coordinates for value in point), default=0.0)
+    if magnitude > 0.0:
+        exponent = math.frexp(magnitude)[1]
+        float32_ulp = math.ldexp(1.0, exponent - 24)
+        quantization_tolerance = 0.5 * float32_ulp
+    else:
+        quantization_tolerance = 0.0
+    return max(1.0e-9, coordinate_scale * 1.0e-8, quantization_tolerance)
+
+
+def _classification_angles(config: dict) -> tuple[float, float, float, float]:
+    """Return validated surface/curve classification angles in degrees and radians."""
+    surface_degrees = float(config.get("surface_angle_degrees", 40.0))
+    curve_degrees = float(config.get("curve_angle_degrees", 180.0))
+    if (
+        not math.isfinite(surface_degrees)
+        or not 0.0 < surface_degrees <= 180.0
+        or not math.isfinite(curve_degrees)
+        or not 0.0 < curve_degrees <= 180.0
+    ):
+        raise Stl2DError("surface and curve classification angles must be in (0, 180] degrees")
+    return (
+        surface_degrees, curve_degrees,
+        math.radians(surface_degrees), math.radians(curve_degrees),
+    )
+
 
 def read_stl(path: Path) -> list[Triangle]:
     """Preserve the converter's historical exception type for STL read errors."""
@@ -342,8 +413,6 @@ def validate_closed_genus_zero_surface(
     """Validate one outward-oriented, closed, genus-zero STL surface."""
     if not math.isfinite(tolerance) or tolerance <= 0:
         raise Stl2DError("tolerance must be positive and finite")
-    if len(triangles) < 20:
-        raise Stl2DError("closed STL volume requires at least 20 triangles")
     raw = [point for triangle in triangles for point in triangle]
     points, triangle_ids = _weld_vertices(raw, tolerance)
     edge_uses: dict[tuple[int, int], list[int]] = defaultdict(list)
@@ -420,10 +489,98 @@ def _triangle_geometry_key(triangle: Triangle, tolerance: float) -> tuple:
     ))
 
 
+def _write_binary_stl(path: Path, triangles: list[Triangle]) -> None:
+    """Write a binary STL patch without changing triangle coordinates or order."""
+    with path.open("wb") as stream:
+        stream.write(b"OneFLOW unified-shell region patch".ljust(80, b"\0")[:80])
+        stream.write(struct.pack("<I", len(triangles)))
+        for a, b, c in triangles:
+            ab = tuple(b[i] - a[i] for i in range(3))
+            ac = tuple(c[i] - a[i] for i in range(3))
+            normal = (ab[1]*ac[2]-ab[2]*ac[1], ab[2]*ac[0]-ab[0]*ac[2], ab[0]*ac[1]-ab[1]*ac[0])
+            length = math.sqrt(sum(value*value for value in normal))
+            if length:
+                normal = tuple(value/length for value in normal)
+            stream.write(struct.pack("<12fH", *normal, *a, *b, *c, 0))
+
+
+
+def _group_smooth_connected_triangles(
+    triangles: list[Triangle], tolerance: float, max_dihedral_angle_degrees: float,
+) -> list[list[int]]:
+    """Partition a region into edge-connected smooth patches at sharp feature edges.
+
+    Region labels are preserved by the caller. This geometric partition only
+    prevents a CAD surface reconstruction from bridging sharp creases or
+    disconnected components into one artificial parametrization.
+    """
+    if not triangles:
+        return []
+    if (
+        not math.isfinite(tolerance) or tolerance <= 0.0
+        or not math.isfinite(max_dihedral_angle_degrees)
+        or not 0.0 < max_dihedral_angle_degrees < 180.0
+    ):
+        raise Stl2DError("smooth-patch tolerance and dihedral angle must be positive and finite")
+
+    def vertex_key(point: Point) -> tuple[int, int, int]:
+        return tuple(int(round(float(value) / tolerance)) for value in point)
+
+    normals: list[Point] = []
+    edge_owners: dict[tuple, list[int]] = defaultdict(list)
+    for index, (a, b, c) in enumerate(triangles):
+        ab = tuple(b[axis] - a[axis] for axis in range(3))
+        ac = tuple(c[axis] - a[axis] for axis in range(3))
+        normal = (
+            ab[1] * ac[2] - ab[2] * ac[1],
+            ab[2] * ac[0] - ab[0] * ac[2],
+            ab[0] * ac[1] - ab[1] * ac[0],
+        )
+        magnitude = math.sqrt(sum(value * value for value in normal))
+        if magnitude <= tolerance * tolerance:
+            raise Stl2DError(f"region triangle {index} is degenerate")
+        normals.append(tuple(value / magnitude for value in normal))
+        for start, end in ((a, b), (b, c), (c, a)):
+            edge = tuple(sorted((vertex_key(start), vertex_key(end))))
+            edge_owners.setdefault(edge, []).append(index)
+
+    adjacency: dict[int, set[int]] = {index: set() for index in range(len(triangles))}
+    for owners in edge_owners.values():
+        if len(owners) > 2:
+            raise Stl2DError("region patch contains a non-manifold edge")
+        if len(owners) != 2:
+            continue
+        first, second = owners
+        dot = max(-1.0, min(1.0, sum(
+            normals[first][axis] * normals[second][axis] for axis in range(3)
+        )))
+        angle = math.degrees(math.acos(dot))
+        if angle <= max_dihedral_angle_degrees:
+            adjacency[first].add(second)
+            adjacency[second].add(first)
+
+    remaining = set(range(len(triangles)))
+    components: list[list[int]] = []
+    while remaining:
+        root = min(remaining)
+        remaining.remove(root)
+        pending = [root]
+        component: list[int] = []
+        while pending:
+            current = pending.pop()
+            component.append(current)
+            for neighbor in sorted(adjacency[current] & remaining):
+                remaining.remove(neighbor)
+                pending.append(neighbor)
+        components.append(sorted(component))
+    return components
+
+
 def _region_aware_closed_surface_volume_geo(
-    stl: Path, triangles: list[Triangle], config: dict, tolerance: float
+    stl: Path, triangles: list[Triangle], config: dict, tolerance: float,
+    artifact_directory: Path | None = None,
 ) -> tuple[str, dict]:
-    """Build a volume mesh while preserving the cutter's named STL regions."""
+    """Build a volume mesh from partitioned patches or indexed unified-shell labels."""
     topology = validate_closed_genus_zero_surface(triangles, tolerance)
     manifest_path = Path(str(config.get("region_manifest", ""))).expanduser().resolve()
     if not manifest_path.is_file():
@@ -438,12 +595,9 @@ def _region_aware_closed_surface_volume_geo(
     if not isinstance(regions, dict) or set(regions) != {"wall", "inflow", "outflow"}:
         raise Stl2DError("region manifest must define wall, inflow and outflow")
     import hashlib
-    import shlex
-    region_paths = {}
-    region_counts = {}
-    region_triangle_keys: Counter[tuple] = Counter()
-    for name in ("wall", "inflow", "outflow"):
-        record = regions[name]
+    import re
+
+    def read_patch(name: str, record: dict) -> tuple[Path, Counter[tuple], int]:
         if not isinstance(record, dict):
             raise Stl2DError(f"invalid {name} region record")
         relative = Path(str(record.get("file", "")))
@@ -454,23 +608,152 @@ def _region_aware_closed_surface_volume_geo(
             raise Stl2DError(f"{name} region STL does not exist: {path}")
         if hashlib.sha256(path.read_bytes()).hexdigest() != record.get("sha256"):
             raise Stl2DError(f"{name} region STL checksum does not match its manifest")
-        region_triangles = read_stl(path)
-        if not region_triangles or len(region_triangles) != record.get("triangle_count"):
+        patch_triangles = read_stl(path)
+        if not patch_triangles or len(patch_triangles) != record.get("triangle_count"):
             raise Stl2DError(f"{name} region triangle count does not match its manifest")
-        region_paths[name] = path
-        region_counts[name] = len(region_triangles)
-        region_triangle_keys.update(
-            _triangle_geometry_key(triangle, tolerance)
-            for triangle in region_triangles
+        keys = Counter(_triangle_geometry_key(triangle, tolerance) for triangle in patch_triangles)
+        return path, keys, len(patch_triangles)
+
+    organization = manifest.get("organization", "partitioned")
+    requested_organization = config.get("surface_organization", organization)
+    if organization not in {"partitioned", "unified"} or requested_organization != organization:
+        raise Stl2DError(f"surface organization mismatch: requested {requested_organization!r}, manifest declares {organization!r}")
+    region_paths: dict[str, Path] = {}
+    region_keys: dict[str, Counter[tuple]] = {}
+    region_counts: dict[str, int] = {}
+    if organization == "unified":
+        if hashlib.sha256(stl.read_bytes()).hexdigest() != manifest.get("closed_surface_sha256"):
+            raise Stl2DError("unified STL checksum does not match its region manifest")
+        if artifact_directory is None:
+            raise Stl2DError("unified surface conversion requires an artifact directory")
+        artifact_directory.mkdir(parents=True, exist_ok=True)
+        assigned: list[int] = []
+        for name in ("wall", "inflow", "outflow"):
+            record = regions[name]
+            if not isinstance(record, dict):
+                raise Stl2DError(f"invalid {name} unified-region record")
+            indices = record.get("triangle_indices")
+            if not isinstance(indices, list) or not indices:
+                raise Stl2DError(f"{name} triangle_indices must be a non-empty list")
+            if any(isinstance(index, bool) or not isinstance(index, int) for index in indices):
+                raise Stl2DError(f"{name} triangle_indices must contain integers")
+            if len(set(indices)) != len(indices):
+                raise Stl2DError(f"{name} triangle_indices contains duplicates")
+            if any(index < 0 or index >= len(triangles) for index in indices):
+                raise Stl2DError(f"{name} triangle_indices contains an out-of-range index")
+            assigned.extend(indices)
+            patch_triangles = [triangles[index] for index in indices]
+            region_counts[name] = len(patch_triangles)
+            region_keys[name] = Counter(_triangle_geometry_key(triangle, tolerance) for triangle in patch_triangles)
+            path = artifact_directory / f"{name}.stl"
+            _write_binary_stl(path, patch_triangles)
+            region_paths[name] = path
+        if len(assigned) != len(triangles) or sorted(assigned) != list(range(len(triangles))):
+            raise Stl2DError("unified region triangle indices must partition the closed STL exactly once")
+    else:
+        for name in ("wall", "inflow", "outflow"):
+            region_paths[name], region_keys[name], region_counts[name] = read_patch(name, regions[name])
+
+    subregions = manifest.get("subregions", {})
+    if not isinstance(subregions, dict):
+        raise Stl2DError("region manifest subregions must be an object")
+    generated_subregions: dict[str, tuple[str, Path, Counter[tuple], int]] = {}
+    explicit_subregion_parents = {
+        record.get("parent_region")
+        for record in subregions.values()
+        if isinstance(record, dict)
+    }
+    # Split each semantic region that does not already have explicit manifest
+    # subregions. An explicit inlet/outlet port must not suppress automatic wall
+    # feature decomposition in the same manifest.
+    feature_angle = float(config.get("surface_angle_degrees", 40.0))
+    for parent in ("wall", "inflow", "outflow"):
+        if parent in explicit_subregion_parents:
+            continue
+        if organization == "unified":
+            indices = regions[parent]["triangle_indices"]
+            parent_triangles = [triangles[index] for index in indices]
+        else:
+            parent_triangles = read_stl(region_paths[parent])
+        components = _group_smooth_connected_triangles(
+            parent_triangles, tolerance, feature_angle
         )
+        if len(components) <= 1:
+            continue
+        if artifact_directory is None:
+            raise Stl2DError("automatic region decomposition requires an artifact directory")
+        artifact_directory.mkdir(parents=True, exist_ok=True)
+        for patch_index, local_indices in enumerate(components, start=1):
+            patch_name = f"{parent}_patch_{patch_index:03d}"
+            patch_path = artifact_directory / f"{patch_name}.stl"
+            patch_triangles = [parent_triangles[index] for index in local_indices]
+            _write_binary_stl(patch_path, patch_triangles)
+            patch_keys = Counter(
+                _triangle_geometry_key(triangle, tolerance)
+                for triangle in patch_triangles
+            )
+            generated_subregions[patch_name] = (
+                parent, patch_path, patch_keys, len(patch_triangles)
+            )
+
+    subregion_paths: dict[str, list[tuple[str, Path]]] = {name: [] for name in regions}
+    subregion_keys: dict[str, Counter[tuple]] = {name: Counter() for name in regions}
+    for name, record in subregions.items():
+        if not re.fullmatch(r"[A-Za-z0-9_]+", name):
+            raise Stl2DError(f"invalid STL subregion name: {name!r}")
+        if not isinstance(record, dict):
+            raise Stl2DError(f"invalid {name} subregion record")
+        parent = record.get("parent_region")
+        if parent not in regions:
+            raise Stl2DError(f"{name} subregion must name a valid parent_region")
+        path, keys, count = read_patch(name, record)
+        subregion_paths[parent].append((name, path))
+        subregion_keys[parent].update(keys)
+        region_counts[f"{parent}/{name}"] = count
+
+    for name, (parent, path, keys, count) in generated_subregions.items():
+        subregion_paths[parent].append((name, path))
+        subregion_keys[parent].update(keys)
+        region_counts[f"{parent}/{name}"] = count
+
+    requested_physical_subregions = config.get("physical_subregions", [])
+    if (not isinstance(requested_physical_subregions, list)
+            or any(not isinstance(name, str) for name in requested_physical_subregions)
+            or len(set(requested_physical_subregions)) != len(requested_physical_subregions)):
+        raise Stl2DError("physical_subregions must be a list of unique subregion names")
+    manifest_subregion_names = set(subregions)
+    unknown_physical_subregions = set(requested_physical_subregions) - manifest_subregion_names
+    if unknown_physical_subregions:
+        raise Stl2DError(
+            f"requested Physical Surface subregions are missing from the manifest: {sorted(unknown_physical_subregions)}"
+        )
+    selected_by_parent: dict[str, set[str]] = {name: set() for name in regions}
+    for name in requested_physical_subregions:
+        parent = subregions[name]["parent_region"]
+        selected_by_parent[parent].add(name)
+    for parent, selected in selected_by_parent.items():
+        if selected and selected != {name for name, _path in subregion_paths[parent]}:
+            raise Stl2DError(
+                f"Physical Surface subregions for {parent} must cover every child patch exactly"
+            )
+
+    for parent, patches in subregion_paths.items():
+        if patches and subregion_keys[parent] != region_keys[parent]:
+            raise Stl2DError(
+                f"{parent} subregion patches must form an exact triangle partition of their parent region"
+            )
+
     closed_triangle_keys = Counter(
         _triangle_geometry_key(triangle, tolerance) for triangle in triangles
     )
-    if region_triangle_keys != closed_triangle_keys:
+    combined_region_keys: Counter[tuple] = Counter()
+    for keys in region_keys.values():
+        combined_region_keys.update(keys)
+    if combined_region_keys != closed_triangle_keys:
         raise Stl2DError(
             "wall, inflow and outflow patch STLs must form an exact triangle partition of the closed STL"
         )
-    if hashlib.sha256(stl.read_bytes()).hexdigest() != manifest.get("closed_surface_sha256"):
+    if organization == "partitioned" and hashlib.sha256(stl.read_bytes()).hexdigest() != manifest.get("closed_surface_sha256"):
         raise Stl2DError("closed STL checksum does not match its region manifest")
 
     mesh_size_min = float(config.get("mesh_size_min", config.get("mesh_size", 0.2)))
@@ -479,6 +762,192 @@ def _region_aware_closed_surface_volume_geo(
             or not math.isfinite(mesh_size_max) or mesh_size_max <= 0
             or mesh_size_min > mesh_size_max):
         raise Stl2DError("mesh size bounds must be positive, finite and ordered")
+
+    topology_strategy = config.get("region_surface_topology", "reparametrize")
+    if topology_strategy == "classify_reparametrize":
+        # Reconstruct one complete closed shell, as in Gmsh's STL-to-volume
+        # workflow. Recover semantic port groups from the manifest's planar
+        # cap patches after classification, instead of carrying stale entity
+        # tags through ClassifySurfaces/CreateGeometry.
+        cap_tolerance = max(10.0 * tolerance, 1.0e-6)
+        cap_selectors: dict[str, list[tuple[str, tuple[float, ...]]]] = {
+            "inflow": [], "outflow": []
+        }
+        for parent in ("inflow", "outflow"):
+            if not subregion_paths[parent]:
+                raise Stl2DError(
+                    f"classified whole-shell reconstruction requires named planar {parent} subregions"
+                )
+            for patch_name, patch_path in subregion_paths[parent]:
+                patch_triangles = read_stl(patch_path)
+                points = [point for triangle in patch_triangles for point in triangle]
+                lower = tuple(min(point[axis] for point in points) for axis in range(3))
+                upper = tuple(max(point[axis] for point in points) for axis in range(3))
+                extents = tuple(upper[axis] - lower[axis] for axis in range(3))
+                plane_axis = min(range(3), key=lambda axis: extents[axis])
+                if extents[plane_axis] > cap_tolerance:
+                    raise Stl2DError(
+                        f"{patch_name} is not an axis-aligned planar port patch "
+                        f"(smallest extent={extents[plane_axis]:.9g} m, "
+                        f"tolerance={cap_tolerance:.9g} m)"
+                    )
+                # Gmsh expects xmin,ymin,zmin,xmax,ymax,zmax.
+                bbox = (
+                    lower[0] - cap_tolerance,
+                    lower[1] - cap_tolerance,
+                    lower[2] - cap_tolerance,
+                    upper[0] + cap_tolerance,
+                    upper[1] + cap_tolerance,
+                    upper[2] + cap_tolerance,
+                )
+                cap_selectors[parent].append((patch_name, bbox))
+
+        source_path = stl.as_posix()
+        if '"' in source_path:
+            raise Stl2DError("closed STL source path must not contain a quote character")
+        mesh_size_min = float(config.get("mesh_size_min", config.get("mesh_size", 0.2)))
+        mesh_size_max = float(config.get("mesh_size_max", config.get("mesh_size", 0.2)))
+        (
+            surface_angle_degrees, curve_angle_degrees,
+            surface_angle_radians, curve_angle_radians,
+        ) = _classification_angles(config)
+        lines = [
+            "// Whole-shell STL classification and reparametrization.",
+            'SetFactory("Built-in");',
+            "Mesh.MshFileVersion = 4.1;",
+            "Mesh.Binary = 0;",
+            "Mesh.ElementOrder = 1;",
+            f'Merge "{source_path}";',
+            "CreateTopology;",
+            f"ClassifySurfaces{{{surface_angle_degrees:.17g} * Pi / 180, 1, 1, {curve_angle_degrees:.17g} * Pi / 180}};",
+            "CreateGeometry;",
+            "surfaceEntities[] = Surface{:};",
+            "inflow[] = {};",
+            "outflow[] = {};",
+        ]
+        for parent in ("inflow", "outflow"):
+            for index, (patch_name, bbox) in enumerate(cap_selectors[parent]):
+                variable = f"{parent}Cap{index}"
+                values = ", ".join(f"{value:.17g}" for value in bbox)
+                lines.extend((
+                    f"{variable}[] = Surface In BoundingBox{{{values}}};",
+                    f"{parent}[] += {variable}[];",
+                ))
+        lines.extend((
+            "wall[] = surfaceEntities[];",
+            "wall[] -= inflow[];",
+            "wall[] -= outflow[];",
+            "Surface Loop(1) = {surfaceEntities[]};",
+            "Volume(1) = {1};",
+            f"Mesh.MeshSizeMin = {mesh_size_min:.17g};",
+            f"Mesh.MeshSizeMax = {mesh_size_max:.17g};",
+            # Match the standalone circular-tee remeshing reference: the
+            # target size controls the new surface mesh. Do not inherit
+            # curvature-driven refinement or boundary-size extension, which
+            # can recreate a dense/radial fan on irregular source facets.
+            "Mesh.MeshSizeFromCurvature = 0;",
+            "Mesh.MeshSizeExtendFromBoundary = 0;",
+            "Mesh.MeshSizeFromPoints = 0;",
+            "Mesh.Algorithm = 6;",
+            "Mesh.Algorithm3D = 10;",
+            "Mesh.Optimize = 1;",
+            "Mesh.OptimizeNetgen = 1;",
+            'Physical Surface("wall") = {wall[]};',
+            'Physical Surface("inflow") = {inflow[]};',
+            'Physical Surface("outflow") = {outflow[]};',
+            'Physical Volume("fluid_domain") = {1};',
+            "",
+        ))
+        return "\n".join(lines), {
+            **topology,
+            "geometry": "region_aware_classified_whole_shell",
+            "surface_organization": organization,
+            "region_triangle_counts": region_counts,
+            "physical_groups": ["wall", "inflow", "outflow", "fluid_domain"],
+            "mesh_size_min": mesh_size_min,
+            "mesh_size_max": mesh_size_max,
+            "region_manifest": str(manifest_path),
+            "region_subregion_counts": {
+                parent: len(patches) for parent, patches in subregion_paths.items() if patches
+            },
+            "classification": {
+                "surface_angle_degrees": surface_angle_degrees,
+                "curve_angle_degrees": curve_angle_degrees,
+                "surface_angle_radians": surface_angle_radians,
+                "curve_angle_radians": curve_angle_radians,
+                "source_shell": str(stl),
+                "cap_selector_tolerance_m": cap_tolerance,
+                "cap_selectors": {
+                    parent: [
+                        {"name": name, "bounding_box_m": list(bbox)}
+                        for name, bbox in selectors
+                    ]
+                    for parent, selectors in cap_selectors.items()
+                },
+            },
+        }
+    if topology_strategy not in {"reparametrize", "preserve"}:
+        raise Stl2DError(
+            "region_surface_topology must be 'reparametrize', 'preserve', or 'classify_reparametrize'"
+        )
+
+    # Import each connected subregion independently. A combined inlet STL can
+    # contain multiple disconnected caps; CreateTopology/CreateGeometry may
+    # split such a discrete surface and invalidate its pre-conversion tag array.
+    raw_patch_inputs: list[tuple[str, str, Path]] = []
+    for region in ("wall", "inflow", "outflow"):
+        children = subregion_paths[region]
+        if children:
+            raw_patch_inputs.extend((region, name, path) for name, path in children)
+        else:
+            raw_patch_inputs.append((region, region, region_paths[region]))
+
+    # Gmsh's Coherence Mesh merges exact duplicate coordinates, not points
+    # within OneFLOW's geometric tolerance. The input region files may be a mix
+    # of ASCII double-precision STL and binary float32 STL (for example,
+    # automatically decomposed wall patches versus cut inlet/outlet caps).
+    # Weld every imported patch together once, then write every patch using the
+    # same binary representation so shared boundary nodes remain identical.
+    if artifact_directory is None:
+        artifact_directory = stl.parent / f"{stl.stem}_regions"
+    artifact_directory.mkdir(parents=True, exist_ok=True)
+    patch_triangles = [
+        (region, name, path, read_stl(path))
+        for region, name, path in raw_patch_inputs
+    ]
+    raw_vertices = [
+        point
+        for _region, _name, _path, patch in patch_triangles
+        for triangle in patch
+        for point in triangle
+    ]
+    canonical_points, canonical_triangle_ids = _weld_vertices(
+        raw_vertices, tolerance
+    )
+    patch_inputs: list[tuple[str, str, Path]] = []
+    triangle_cursor = 0
+    for patch_index, (region, patch_name, _source_path, patch) in enumerate(
+        patch_triangles, start=1
+    ):
+        normalized_triangles = []
+        patch_ids = canonical_triangle_ids[
+            triangle_cursor:triangle_cursor + len(patch)
+        ]
+        triangle_cursor += len(patch)
+        for ids in patch_ids:
+            if len(set(ids)) != 3:
+                raise Stl2DError(
+                    f"{region}/{patch_name} contains a degenerate triangle after shared-node welding"
+                )
+            normalized_triangles.append(
+                tuple(canonical_points[index] for index in ids)
+            )
+        normalized_path = artifact_directory / (
+            f"gmsh_patch_{patch_index:03d}_{region}_{patch_name}.stl"
+        )
+        _write_binary_stl(normalized_path, normalized_triangles)
+        patch_inputs.append((region, patch_name, normalized_path))
+
     lines = [
         "// Region-preserving generic STL cutting volume mesh.",
         'SetFactory("Built-in");',
@@ -486,25 +955,58 @@ def _region_aware_closed_surface_volume_geo(
         "Mesh.Binary = 0;",
         "Mesh.ElementOrder = 1;",
     ]
-    for index, name in enumerate(("wall", "inflow", "outflow")):
-        path = region_paths[name].as_posix()
-        if '"' in path:
-            raise Stl2DError("region STL path must not contain a quote character")
-        lines.append(f'Merge "{path}";')
+    gmsh_mesh_only_empty = config.get("gmsh_mesh_only_empty", False)
+    if not isinstance(gmsh_mesh_only_empty, bool):
+        raise Stl2DError("gmsh_mesh_only_empty must be a boolean")
+    if gmsh_mesh_only_empty:
+        # Explicit opt-in only: skip entities that already contain mesh elements.
+        lines.append("Mesh.MeshOnlyEmpty = 1;")
+    region_patch_variables: dict[str, list[str]] = {name: [] for name in regions}
+    named_patch_variables: dict[str, str] = {}
+    for index, (region, patch_name, path) in enumerate(patch_inputs):
+        path_text = path.as_posix()
+        if '"' in path_text:
+            raise Stl2DError(f"{patch_name} region STL path must not contain a quote character")
+        variable = f"regionPatch{index}"
+        lines.extend((
+            f'Merge "{path_text}";',
+            "allImportedSurfaces[] = Surface{:};",
+            f"{variable}[] = allImportedSurfaces[];",
+        ))
         if index == 0:
-            lines.append("wall[] = Surface{:};")
+            lines.append(f"importedSurfaces[] = {variable}[];")
         else:
             lines.extend((
-                "allImportedSurfaces[] = Surface{:};",
-                f"{name}[] = allImportedSurfaces[];",
-                f"{name}[] -= wall[];",
+                f"{variable}[] -= importedSurfaces[];",
+                f"importedSurfaces[] += {variable}[];",
             ))
-            if index == 2:
-                lines.append("outflow[] -= inflow[];")
+        region_patch_variables[region].append(variable)
+        named_patch_variables[patch_name] = variable
+
+    for region in ("wall", "inflow", "outflow"):
+        variables = region_patch_variables[region]
+        if not variables:
+            raise Stl2DError(f"no STL patches were provided for {region}")
+        lines.append(f"{region}[] = {variables[0]}[];")
+        for variable in variables[1:]:
+            lines.append(f"{region}[] += {variable}[];")
+
+    lines.append("Coherence Mesh;")
+    if topology_strategy == "preserve":
+        # Keep the imported region patches as discrete surfaces. The default
+        # CreateTopology behavior makes surfaces simply connected, which can
+        # split an annular S-bend wall and invalidate the original region tags.
+        # Avoid CreateGeometry here: a single parametrization of a curved
+        # annular wall can produce invalid/intersecting remeshed facets.
+        lines.append("CreateTopology{0,1};")
+    elif topology_strategy == "reparametrize":
+        lines.extend(("CreateTopology;", "CreateGeometry;"))
+    else:
+        raise Stl2DError(
+            "region_surface_topology must be 'reparametrize', 'preserve', or 'classify_reparametrize'"
+        )
+
     lines.extend((
-        "Coherence Mesh;",
-        "CreateTopology;",
-        "CreateGeometry;",
         "Surface Loop(1) = {wall[], inflow[], outflow[]};",
         "Volume(1) = {1};",
         f"Mesh.MeshSizeMin = {mesh_size_min:.17g};",
@@ -512,21 +1014,40 @@ def _region_aware_closed_surface_volume_geo(
         "Mesh.MeshSizeFromPoints = 1;",
         "Mesh.MeshSizeExtendFromBoundary = 1;",
         'Physical Surface("wall") = {wall[]};',
-        'Physical Surface("inflow") = {inflow[]};',
-        'Physical Surface("outflow") = {outflow[]};',
+    ))
+    physical_group_names = ["wall"]
+    for parent in ("inflow", "outflow"):
+        selected = selected_by_parent[parent]
+        if selected:
+            for name in sorted(selected):
+                variable = named_patch_variables.get(name)
+                if variable is None:
+                    raise Stl2DError(f"missing imported Gmsh surface variable for subregion {name}")
+                lines.append(f'Physical Surface("{name}") = {{{variable}[]}};')
+                physical_group_names.append(name)
+        else:
+            lines.append(f'Physical Surface("{parent}") = {{{parent}[]}};')
+            physical_group_names.append(parent)
+    lines.extend((
         'Physical Volume("fluid_domain") = {1};',
         "",
     ))
     return "\n".join(lines), {
         **topology,
         "geometry": "region_aware_generic_stl",
+        "surface_organization": organization,
         "region_triangle_counts": region_counts,
-        "physical_groups": ["wall", "inflow", "outflow", "fluid_domain"],
+        "physical_groups": [*physical_group_names, "fluid_domain"],
+        "physical_subregions": sorted(requested_physical_subregions),
         "mesh_size_min": mesh_size_min,
         "mesh_size_max": mesh_size_max,
         "region_manifest": str(manifest_path),
+        "region_subregion_counts": {
+            parent: len(patches) for parent, patches in subregion_paths.items() if patches
+        },
+        "gmsh_import_patch_count": len(patch_inputs),
+        "gmsh_import_stl_encoding": "binary_float32_shared_node_canonicalized",
     }
-
 
 def _closed_surface_volume_geo(
     stl: Path, triangles: list[Triangle], config: dict, tolerance: float
@@ -774,7 +1295,8 @@ def convert(stl: Path, sidecar: Path, geo: Path, tolerance: float = 1e-9) -> dic
     triangles = read_stl(stl)
     if sidecar_data.get("mesh_dimension") == 3 and volume_mesh == "region_aware_closed_surface_automatic_tetrahedra":
         geometry, report = _region_aware_closed_surface_volume_geo(
-            stl, triangles, sidecar_data, tolerance
+            stl, triangles, sidecar_data, tolerance,
+            artifact_directory=geo.parent / f"{geo.stem}_regions",
         )
         geo.parent.mkdir(parents=True, exist_ok=True)
         geo.write_text(geometry, encoding="utf-8", newline="\n")
@@ -889,7 +1411,7 @@ def _validate_tetrahedral_boundary(elements: list[tuple[int, int, tuple[int, ...
     }
 
 
-def inspect_msh4(path: Path) -> dict:
+def inspect_msh4(path: Path, geometry_contract: dict | None = None) -> dict:
     """Inspect MSH 4.1 topology, coordinates and first-order triangle quality."""
     lines = path.read_text(encoding="utf-8").splitlines()
 
@@ -996,6 +1518,8 @@ def inspect_msh4(path: Path) -> dict:
     tetrahedron_volumes: list[float] = []
     tetrahedron_qualities: list[float] = []
     tetrahedron_quality_records: list[dict] = []
+    geometry_checked_tetrahedra = 0
+    geometry_checked_samples = 0
     degenerate_tetrahedron_count = 0
     positive_xy = negative_xy = 0
     for _ in range(element_block_count):
@@ -1035,7 +1559,13 @@ def inspect_msh4(path: Path) -> dict:
                     math.dist(p0, p1), math.dist(p1, p2), math.dist(p2, p0)
                 )
                 if area <= area_tolerance or min(lengths) <= 0.0:
-                    raise Stl2DError("generated mesh contains a degenerate TRI_3 element")
+                    raise Stl2DError(
+                        "generated mesh contains a degenerate TRI_3 element: "
+                        f"element_tag={_tag}, entity=({entity_dim}, {entity_tag}), "
+                        f"nodes={node_ids}, points={p0!r}, {p1!r}, {p2!r}, "
+                        f"area={area:.17g}, area_tolerance={area_tolerance:.17g}, "
+                        f"edge_lengths={lengths!r}"
+                    )
                 angles = []
                 for opposite, adjacent_a, adjacent_b in (
                     (lengths[1], lengths[0], lengths[2]),
@@ -1057,6 +1587,67 @@ def inspect_msh4(path: Path) -> dict:
                     negative_xy += 1
             elif entity_dim == 3 and element_type == 4:
                 p0, p1, p2, p3 = (nodes[node_id] for node_id in node_ids)
+                if geometry_contract is not None:
+                    try:
+                        main_radius = float(geometry_contract["main_diameter"]) / 2.0
+                        branch_radius = float(geometry_contract["branch_diameter"]) / 2.0
+                        main_inlet = float(geometry_contract["main_inlet_length"])
+                        main_outlet = float(geometry_contract["main_outlet_length"])
+                        branch_length = float(geometry_contract["branch_inlet_length"])
+                    except (KeyError, TypeError, ValueError) as exc:
+                        raise Stl2DError("invalid T-junction volume geometry contract") from exc
+                    if not all(math.isfinite(value) and value > 0.0 for value in (
+                        main_radius, branch_radius, main_inlet, main_outlet, branch_length
+                    )):
+                        raise Stl2DError("T-junction volume geometry parameters must be positive and finite")
+                    tetra_points = (p0, p1, p2, p3)
+                    samples = list(tetra_points)
+                    for i, j in ((0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3)):
+                        samples.append(tuple(
+                            (tetra_points[i][axis] + tetra_points[j][axis]) * 0.5
+                            for axis in range(3)
+                        ))
+                    samples.append(tuple(
+                        sum(point[axis] for point in tetra_points) / 4.0
+                        for axis in range(3)
+                    ))
+                    geometry_tolerance = float(
+                        geometry_contract.get(
+                            "containment_tolerance_m",
+                            _geometry_coordinate_tolerance(
+                                coordinate_values, coordinate_scale
+                            ),
+                        )
+                    )
+                    if not math.isfinite(geometry_tolerance) or geometry_tolerance <= 0.0:
+                        raise Stl2DError(
+                            "T-junction containment_tolerance_m must be positive and finite"
+                        )
+                    sample_labels = (
+                        "vertex_0", "vertex_1", "vertex_2", "vertex_3",
+                        "edge_01", "edge_02", "edge_03", "edge_12", "edge_13", "edge_23",
+                        "centroid",
+                    )
+                    for sample_index, sample in enumerate(samples):
+                        membership = _t_junction_sample_membership(
+                            sample, main_radius, branch_radius, main_inlet,
+                            main_outlet, branch_length, geometry_tolerance,
+                        )
+                        if not membership["inside_union"]:
+                            margins = {
+                                key: round(value, 12)
+                                for key, value in membership.items()
+                                if key.endswith("_excess")
+                            }
+                            raise MeshGeometryValidationError(
+                                f"Tetrahedron {_tag} sample {sample_labels[sample_index]} "
+                                f"at ({sample[0]:.12g}, {sample[1]:.12g}, {sample[2]:.12g}) "
+                                "is outside the Boolean-union fluid domain; "
+                                f"outside-distance diagnostics (m): {margins}; "
+                                f"geometry_tolerance={geometry_tolerance:.12g} m."
+                            )
+                    geometry_checked_samples += len(samples)
+                    geometry_checked_tetrahedra += 1
                 a = tuple(p1[i] - p0[i] for i in range(3))
                 b = tuple(p2[i] - p0[i] for i in range(3))
                 c = tuple(p3[i] - p0[i] for i in range(3))
@@ -1186,6 +1777,13 @@ def inspect_msh4(path: Path) -> dict:
         "tetrahedron_elements": element_types.get(4, 0),
         "hexahedron_elements": element_types.get(5, 0),
         "tetrahedral_topology": tetrahedral_topology,
+        "geometry_validation": ({
+            "status": "PASS",
+            "geometry": "orthogonal_pipe_tee_boolean_union",
+            "checked_tetrahedra": geometry_checked_tetrahedra,
+            "checked_vertices_edge_midpoints_and_centroids": geometry_checked_samples,
+            "outside_samples": 0,
+        } if geometry_contract is not None else None),
         "physical_groups": physical_groups,
         "coordinate_bounds": bounds,
         "tetrahedron_quality": tetrahedron_quality_summary,

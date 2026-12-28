@@ -1,4 +1,5 @@
 #include <gtest/gtest.h>
+#include <cmath>
 #include "GmshMeshReader.h"
 #include <stdexcept>
 #include <string>
@@ -7,6 +8,59 @@
 #include <iterator>
 #include <sstream>
 namespace {
+const std::string mesh22=R"MSH($MeshFormat
+2.2 0 8
+$EndMeshFormat
+$PhysicalNames
+2
+2 1 "wall"
+2 2 "main_inflow"
+$EndPhysicalNames
+$Nodes
+4
+10 0 0 0
+20 1 0 0
+30 0 1 0
+40 1 1 0
+$EndNodes
+$Elements
+2
+1 2 2 1 10 10 20 30
+2 2 2 2 20 20 40 30
+$EndElements
+)MSH";
+const std::string msh41PhysicalGroups=R"MSH($MeshFormat
+4.1 0 8
+$EndMeshFormat
+$PhysicalNames
+2
+2 1 "wall"
+2 2 "main_left"
+$EndPhysicalNames
+$Entities
+0 0 2 0
+1 0 0 0 1 1 0 1 1 0
+2 0 0 0 1 1 0 1 2 0
+$EndEntities
+$Nodes
+2 4 10 40
+2 1 0 3
+10 20 30
+0 0 0
+1 0 0
+0 1 0
+2 2 0 1
+40
+0 0 1
+$EndNodes
+$Elements
+2 2 1 2
+2 1 2 1
+1 10 20 30
+2 2 2 1
+2 10 30 40
+$EndElements
+)MSH";
 const std::string mesh=R"MSH($MeshFormat
 4.1 0 8
 $EndMeshFormat
@@ -41,6 +95,20 @@ $Elements
 $EndElements
 )MSH";
 }
+TEST(GmshMeshReaderTest, ReadsMsh41PhysicalSurfaceAssociations) {
+    const auto parsed = ONEFLOW::ReadGmsh41AsciiMesh(msh41PhysicalGroups);
+    ASSERT_EQ(parsed.version, "4.1");
+    ASSERT_EQ(parsed.physicalNames.size(), 2u);
+    EXPECT_EQ(parsed.physicalNames.at({2, 1}), "wall");
+    EXPECT_EQ(parsed.physicalNames.at({2, 2}), "main_left");
+    EXPECT_EQ(parsed.entityPhysicalTags.at({2, 1}), (std::vector<long long>{1}));
+    EXPECT_EQ(parsed.entityPhysicalTags.at({2, 2}), (std::vector<long long>{2}));
+    ASSERT_EQ(parsed.elements.size(), 2u);
+    EXPECT_EQ(parsed.elements[0].entityDimension, 2);
+    EXPECT_EQ(parsed.elements[0].entityTag, 1);
+    EXPECT_EQ(parsed.elements[1].entityTag, 2);
+}
+
 TEST(GmshMeshReaderTest, ReadsCoordinatesEntityAndOrderedConnectivity) {
  auto m=ONEFLOW::ReadGmsh41AsciiMesh(mesh);ASSERT_EQ(m.nodes.size(),4u);ASSERT_EQ(m.elements.size(),6u);
  EXPECT_EQ(m.nodes[0].tag,10);EXPECT_DOUBLE_EQ(m.nodes[2].coordinates[1],1.0);
@@ -123,6 +191,72 @@ TEST(GmshMeshReaderTest, RejectsSurfaceTrianglesThatDoNotMatchTetrahedralFaces) 
 }
 
 
+TEST(GmshMeshReaderTest, ReportsUnitMeanRatioForRegularTetrahedron) {
+    ONEFLOW::GmshMesh mesh;
+    const double root3 = std::sqrt(3.0);
+    const double rootTwoThirds = std::sqrt(2.0 / 3.0);
+    const std::array<std::array<double, 3>, 4> coordinates{{
+        {{0.0, 0.0, 0.0}},
+        {{1.0, 0.0, 0.0}},
+        {{0.5, root3 / 2.0, 0.0}},
+        {{0.5, root3 / 6.0, rootTwoThirds}}
+    }};
+    for (std::size_t i = 0; i < coordinates.size(); ++i) {
+        ONEFLOW::GmshNode node;
+        node.tag = static_cast<long long>(i + 1);
+        node.coordinates = coordinates[i];
+        mesh.nodeTagToIndex.emplace(node.tag, mesh.nodes.size());
+        mesh.nodes.push_back(node);
+    }
+    ONEFLOW::GmshElement tetrahedron;
+    tetrahedron.entityDimension = 3;
+    tetrahedron.type = 4;
+    tetrahedron.nodeTags = {1, 2, 3, 4};
+    mesh.elements.push_back(tetrahedron);
+
+    const auto report = ONEFLOW::BuildGmshMeshReadReport(mesh);
+    EXPECT_EQ(report.tetrahedronCount, 1u);
+    EXPECT_EQ(report.degenerateTetrahedronCount, 0u);
+    EXPECT_NEAR(report.minimumTetrahedronVolume, std::sqrt(2.0) / 12.0, 1.0e-12);
+    EXPECT_NEAR(report.maximumTetrahedronVolume, std::sqrt(2.0) / 12.0, 1.0e-12);
+    EXPECT_NEAR(report.minimumTetrahedronMeanRatio, 1.0, 1.0e-12);
+    EXPECT_NEAR(report.maximumTetrahedronMeanRatio, 1.0, 1.0e-12);
+
+    const std::string json = ONEFLOW::GmshMeshReadReportToJson(report);
+    EXPECT_NE(json.find("\"tetra_4_geometry\""), std::string::npos);
+    EXPECT_NE(json.find("\"minimum_mean_ratio\""), std::string::npos);
+}
+
+TEST(GmshMeshReaderTest, ReportsDegenerateTetrahedronWithoutHidingItsQuality) {
+    ONEFLOW::GmshMesh mesh;
+    const std::array<std::array<double, 3>, 4> coordinates{{
+        {{0.0, 0.0, 0.0}},
+        {{1.0, 0.0, 0.0}},
+        {{0.0, 1.0, 0.0}},
+        {{1.0, 1.0, 0.0}}
+    }};
+    for (std::size_t i = 0; i < coordinates.size(); ++i) {
+        ONEFLOW::GmshNode node;
+        node.tag = static_cast<long long>(i + 1);
+        node.coordinates = coordinates[i];
+        mesh.nodeTagToIndex.emplace(node.tag, mesh.nodes.size());
+        mesh.nodes.push_back(node);
+    }
+    ONEFLOW::GmshElement tetrahedron;
+    tetrahedron.entityDimension = 3;
+    tetrahedron.type = 4;
+    tetrahedron.nodeTags = {1, 2, 3, 4};
+    mesh.elements.push_back(tetrahedron);
+
+    const auto report = ONEFLOW::BuildGmshMeshReadReport(mesh);
+    EXPECT_EQ(report.tetrahedronCount, 1u);
+    EXPECT_EQ(report.degenerateTetrahedronCount, 1u);
+    EXPECT_DOUBLE_EQ(report.minimumTetrahedronVolume, 0.0);
+    EXPECT_DOUBLE_EQ(report.maximumTetrahedronVolume, 0.0);
+    EXPECT_DOUBLE_EQ(report.minimumTetrahedronMeanRatio, 0.0);
+    EXPECT_DOUBLE_EQ(report.maximumTetrahedronMeanRatio, 0.0);
+}
+
 TEST(GmshMeshReaderTest, ReadsBundledSquareMshFileAndBuildsDiagnosticReport) {
     const std::string path =
         std::string(ONEFLOW_SOURCE_DIR) + "/grid/conversion/gmsh_to_cgns/grid/square.msh";
@@ -154,6 +288,8 @@ TEST(GmshMeshReaderTest, ReadsBundledSquareMshFileAndBuildsDiagnosticReport) {
     EXPECT_DOUBLE_EQ(report.maximumCoordinates[1], 1.0);
     EXPECT_DOUBLE_EQ(report.minimumTriangleArea, 0.5);
     EXPECT_DOUBLE_EQ(report.maximumTriangleArea, 0.5);
+    EXPECT_EQ(report.tetrahedronCount, 0u);
+    EXPECT_EQ(report.degenerateTetrahedronCount, 0u);
 
     const std::string json = ONEFLOW::GmshMeshReadReportToJson(report);
     EXPECT_NE(json.find("\"status\": \"READ_SUCCESS\""), std::string::npos);
@@ -229,4 +365,30 @@ TEST(GmshMeshReaderTest, ReadsTwoQuadRouteFixtureAndPreservesInternalInterfaceSe
     }
     EXPECT_EQ(quadCells, 2u);
     EXPECT_EQ(lineElements, 7u);
+}
+
+TEST(GmshMeshReaderTest, ReadsMsh22AsciiPhysicalSurfaceGroups) {
+    const auto parsed = ONEFLOW::ReadGmsh22AsciiMesh(mesh22);
+    ASSERT_EQ(parsed.version, "2.2");
+    ASSERT_EQ(parsed.nodes.size(), 4u);
+    ASSERT_EQ(parsed.elements.size(), 2u);
+    EXPECT_EQ(parsed.physicalNames.at({2, 1}), "wall");
+    EXPECT_EQ(parsed.physicalNames.at({2, 2}), "main_inflow");
+    EXPECT_EQ(parsed.entityPhysicalTags.at({2, 10}), (std::vector<long long>{1}));
+    EXPECT_EQ(parsed.entityPhysicalTags.at({2, 20}), (std::vector<long long>{2}));
+    EXPECT_EQ(parsed.elements[0].nodeTags, (std::vector<long long>{10, 20, 30}));
+}
+TEST(GmshMeshReaderTest, RejectsBinaryOrUnsupportedMsh22Format) {
+    auto bad = mesh22;
+    const auto marker = bad.find("2.2 0 8");
+    ASSERT_NE(marker, std::string::npos);
+    bad.replace(marker, 7, "2.2 1 8");
+    EXPECT_THROW(ONEFLOW::ReadGmsh22AsciiMesh(bad), std::runtime_error);
+}
+TEST(GmshMeshReaderTest, RejectsMsh22ElementsWithUnknownNodes) {
+    auto bad = mesh22;
+    const auto marker = bad.find("10 20 30");
+    ASSERT_NE(marker, std::string::npos);
+    bad.replace(marker, 8, "10 20 99");
+    EXPECT_THROW(ONEFLOW::ReadGmsh22AsciiMesh(bad), std::runtime_error);
 }
