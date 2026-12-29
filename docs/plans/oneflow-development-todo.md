@@ -2,23 +2,32 @@
 
 本页跟踪 [Phase Plan](oneflow-development-plan.md) 的当前切片。父项和子项沿用计划编号；更细的执行步骤记在对应子项下。当前验收完成后移出本页，将复验结论和证据索引留在计划或对应报告。
 
-## 当前状态（2026-12-28 第三轮：L4 NaN 已修复，residual 仍差 1.4 倍门禁）
+## 当前状态（2026-12-29 第四轮：第二偏差已判别——step 1 更新后两臂 q 已不同）
 
-分支 `dev`，与 `origin/dev` 同步，工作树干净。2026-12-28 上午把 origin/master（`d9b1a5cef`）合并入 `dev`
-（`896be48b3`）；下午两个 delivery batch：`a2ef4ccd8`（L4 NaN 诊断轮：只改诊断输出，五个昆山作业把
-step 3 `-nan` 收敛到单一根因）与随后的 **F2 修复**（`InterfaceTask.cpp::HostInterfaceSkipped()` 只在设备
-拥有全部 halo 时跳过 host 接口交换；粘性算例保留完整 host 交换）。修复已在昆山 8 步验证：
-**NaN 消失、零态 ghost 归零、aero `0`、device-path usable**，residual 从 `-nan` 变为 **1.406e-12**
-（门禁 1e-12，**仍 fail**，超 1.4 倍）。剩余的是一个**独立的第二偏差**（step 1 的 res4 差 8.7e-14，
-之后 eq2/eq5 线性漂移 +1.5e-13/步，与 ghost 所有权无关，1 zone 没有），见 L4 小节。
+分支 `dev`，基线是 F2 修复（`f9956f68c`，NaN 根因与修复证据见 L4 小节）。2026-12-29 判别实验
+（作业 `133159661`：HEAD + `TRACE_QSUM` 诊断，stash 树 `40d30556`，binary `b42f6a09`，b13r4n17，
+8 rank / 1 DCU / 8 步两臂 trace）回答了上一轮设计的问题，答案是**不同**：step 1 host 更新后的 q
+校验和（每方程 `sum/abs/max`，owned cells、同一 host 串行归约、无 D2H）在 **8/8 rank 全部不同**，
+64/64 个 (step, rank) 对有差异、首个差异就在 step 1。eq3（w 动量）8/8 rank：rank 0/1/6/7 的
+`|sum diff|` 达 4.6e-9–4.0e-8，rank 2–5 在 1e-17 量级（这些 zone 的 w 场本身 ~1e-16，是抵消噪声）；
+rank 0/1 另有 eq0/eq2/eq4（eq0 `|sum diff|` 1.5e-11–3.6e-11，相对 ~1e-15），rank 7 的 eq0/eq4 仅 max
+不同。同一作业的探针行免改动地补充了链路位置：step 1 两臂 `timestep` 逐位相同；`TRACE_RHS AFTER_INV`
+探针值 8/8 rank 已不同；`AFTER_VIS` 在其上新增差异方程；`AFTER_SRC`≈`AFTER_VIS`。res.dat：step 1 只有
+res4 差 8.738e-14（res1/2/5 逐位相同），step 2 起 res2/res5 线性漂移，step 8 residual 1.406e-12 fail、
+aero 0、device-path usable（NaN 修复保持）。**结论：第二偏差在 step 1 的 RHS 链（无粘残差项或其设备
+梯度输入）就有真实差，不是范数口径；eq3 先可见，eq0/eq4 经块 LU-SGS 耦合进入。1 zone 逐位通过
+（3.2e-20）⇒ 偏差是分区路径特有、roundoff 量级，嫌疑集中在接口邻域的设备梯度/无粘通量，而不是宏观逻辑错。**
 **8 zone 仍未通过，不得声称 8 zone 通过、不得引用 8:1。当前 SHA 以 `git rev-parse --short HEAD` 为准。**
 
-**接手后第一件事（已设计好，未执行）——第二偏差的判别实验**：先回答"step 1 更新后两臂的 `q` 是否逐位相同"。
-做法：在 `UNsUpdate.cpp` 的 `TRACE_UPD_POST` 行加每方程 `sum(q)`/`sum(|q|)`/`max(q)` 校验和（只读、无 D2H、
-两臂同一代码路径），用 `of-nantrace.slurm`（`OF_STEPS=8`）跑一轮，比较两臂 step 1 的校验和。
-- 相同 ⇒ res4 的 8.7e-14 只是设备归约/范数口径差，漂移来自 step 2 之后（下一个嫌疑：接口面邻域的 host
-  ghost 梯度/粘性通量，可用 `TRACE_RHS AFTER_VIS` 的逐 cell 版本追）；
-- 不同 ⇒ step 1 的 RHS 就有真实差，按 `sum` 不同的方程直接追接口面 vs 边界面的通量。
+**下一步（已设计，未执行）——按 cell 邻域二分 step 1 的残差差异**：把 TRACE_QSUM 的 owned-cell 校验和
+推广到 `TRACE_RHS` 的 `AFTER_INV`/`AFTER_VIS` 点（res 每方程 `sum/abs/max`）与梯度场
+（dqdx/dqdy/dqdz），并按邻域拆分归约：内部 cell / 接口邻接 owned cell / 边界邻接 owned cell。仍用
+`of-nantrace.slurm`（`OF_STEPS=8`）跑一轮，比较两臂 step 1：
+- 差异集中在接口邻接 cell ⇒ 追接口 ghost 梯度/通量路径（host 交换 + 设备梯度 halo 的交界处）；
+- 差异均匀分布于全部 owned cell ⇒ 设备 kernel 归约顺序/FMA 与 host 不同——这与 1 zone 逐位通过矛盾，
+  需要再核对两配置下 kernel 输入是否真的逐位相同。
+坑：集群侧 `of-nantrace.slurm` 生成 `trace-lines.txt` 的 grep 白名单不含 `TRACE_QSUM`/新标记，新行要从
+`xb/cpu.log`/`xb/hip.log` 原始日志提取（下轮可顺手把标记加进脚本 grep）。
 **不要用 `ONEFLOW_UNS_STAGE_TRACE_FILE` 做 HIP 臂对比**：它在 HIP 下会额外触发一次 D2H 镜像刷新
 （arch 文档记录过"不开 STAGE_TRACE 避免诊断 D2H 污染"），可能复现 `b8c5748c7` 之前的 host 覆盖问题。
 
@@ -65,7 +74,8 @@ sha256）→ 作业内 `of-sync-src.sh` 解包 → `build-accel.sh --configure-o
 
 **当前焦点**：B.4.1 的 L1–L3（1 zone / 1 rank）已全过；8 zone / 8 rank full-dev 的第 3 步 `-nan`
 **已修复**（F2：粘性多区算例保留完整 host 接口交换），residual 从 `-nan` 降到 **1.406e-12**，距 1e-12 门禁
-还差 1.4 倍——剩余是独立的第二偏差（见 L4）。下一步是按状态块的判别实验定位它；**未 pass 前不报 8:1。**
+还差 1.4 倍。第二偏差已判别（`133159661`）：step 1 更新后两臂 q 已不同，差异从无粘残差链进场（见 L4）。
+下一步是按 cell 邻域二分定位它；**未 pass 前不报 8:1。**
 
 ## 历史基线（2026-11-22 轮次，只作对照）
 
@@ -108,7 +118,7 @@ sha256）→ 作业内 `of-sync-src.sh` 解包 → `build-accel.sh --configure-o
   - [x] **L1 host-flux 20 步**：`evidence/gate/128965585-b41sym`，residual/aero 均 `max_rel=0`。当时两臂都不走 device flux，所以这一级只隔离了 boundary 一项。
   - [x] **L2 full-dev 20 步**：`evidence/gate/129045272-b41sym`，`DEVICE_FLUX_ON=yes`、`DEVICE_GRADIENT_ON=yes`、`TIMING_USABLE=yes`（parse exit 0），residual `6.776264e-21` pass、aero `0`。
   - [x] **L3 full-dev 200 步**：`evidence/gate/129048798-b41sym`，同三判据全 yes，residual `3.218725e-20` pass（row 179 field 6）、aero `0`，两臂 rc=0。`flow` 仍是 level2 历史槽 `binary_byte_diff`，属已知项，不影响续算。
-  - [ ] **L4 8 zone / 8 rank（未通过；第 3 步 NaN 已修复为 2026-12-28 的 F2，residual 1.406e-12 距 1e-12 门禁差 1.4 倍，第二偏差待定位）**：上述 L1–L3 都是 **1 zone / 1 rank**。8 zone 的 flagship full-dev 数值 fail。
+  - [ ] **L4 8 zone / 8 rank（未通过；第 3 步 NaN 已修复为 2026-12-28 的 F2，residual 1.406e-12 距 1e-12 门禁差 1.4 倍；2026-12-29 判别：第二偏差在 step 1 RHS 链进场，待按邻域二分）**：上述 L1–L3 都是 **1 zone / 1 rank**。8 zone 的 flagship full-dev 数值 fail。
   - **初始三分法（历史证据）**：全 host `129082789` residual 0 pass；device flux on + 梯度 off `129083701` residual 3.4e-21 pass；双 on `129056842` residual 2.0e-6 fail。8 zone 下 aero 3.6e-2 的差在纯 host 对照里同样存在（分区累加顺序差异），aero 闸门只对单 zone 有效。这一阶段把问题指向「device 梯度链」，但后续六次集群实验改变了结论。
 
   **2026-11-29 集群诊断（全部经 scnet-hpc 在昆山 kshdnormal / 8 rank / 1 DCU 上实跑；证据在 `<ws>/evidence/gate/<jobid>/`）**
@@ -247,6 +257,10 @@ sha256）→ 作业内 `of-sync-src.sh` 解包 → `build-accel.sh --configure-o
 - **B.5.1 full-dev 基线**：同 `129048798`，LU-SGS 占 HIP 顶层 52.7%，端到端 2.42×
 - **B.4.1 L4 NaN 诊断轮（2026-12-28，HEAD `adcccbe96` + 诊断输出）**：`evidence/gate/133082409`（step 2 `dq` 全 NaN）、`133084154`（LU-SGS 全部输入有限）、`133084948`（上扫掠首 cell）、`133085783`（面行：γ=0 ghost）、`133087153`（零态 ghost 时序）；`133080823` 是探针越界 abort 的反例。
 - **B.4.1 L4 修复轮（2026-12-28，HEAD `a2ef4ccd8` + F2）**：`evidence/gate/133090982`（F1：NaN 消失，residual 1.405e-12）、`133092223`（F2，保留：NaN 消失，residual 1.406e-12，aero 0，device-path usable）；两作业都含完整 `cross-backend.tsv`/`device-path.txt`/`trace-lines.txt`。
+- **B.4.1 L4 第二偏差判别轮（2026-12-29，HEAD `f9956f68c` + TRACE_QSUM）**：`evidence/gate/133159661`
+  （stash 树 `40d30556`，binary `b42f6a09`）：residual 1.406e-12 fail / aero 0 / device-path usable 保持；
+  step 1 更新后 q 校验和 8/8 rank 不同（eq3 全员、eq0/eq4 部分），`TRACE_RHS AFTER_INV` 探针 8/8 rank
+  已不同、timestep 逐位相同。`TRACE_QSUM` 行在 `xb/cpu.log`/`xb/hip.log`，不在 `trace-lines.txt`。
 - **混合路径反例（勿当基线）**：`evidence/gate/128983927-b41sym`，只设 batch allow，`gradient_kernel=0`
 - **SA 全链路**：`128693499-saport`（首版，b13r2n04）、`128694886-saport`（去无用上传后，b13r3n03）
 - 早期粘性：`xb-*` 历史作业（§5 早期记录已随 2026-11-28 文档收口删除，见下方历史快照链接）；H1/H2 与网格阶梯同理

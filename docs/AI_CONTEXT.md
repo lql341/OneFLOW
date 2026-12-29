@@ -28,7 +28,7 @@ Reading order for an accelerator task:
 Do not start by reading the whole repository, and do not trust a handoff note over the current
 source and tests. A plan describes intent, not proof that a feature or test exists.
 
-## Current accelerator status (2026-12-28, third round)
+## Current accelerator status (2026-12-29, fourth round)
 
 - **Branch**: `dev`, kept identical to `origin/dev`; working tree clean at the last handoff commit.
   On 2026-12-28 origin/master (`d9b1a5cef`, 2026-12-24 tip) was merged into `dev` (merge commit
@@ -38,7 +38,9 @@ source and tests. A plan describes intent, not proof that a feature or test exis
   round that located the step-3 NaN (`a2ef4ccd8`) added trace output and probe guard rails only;
   the following F2 fix (`InterfaceTask.cpp::HostInterfaceSkipped()`, one predicate) is the latest
   numerical change and is committed with the docs that record its 8-step evidence and the still
-  open residual deviation.
+  open residual deviation. On 2026-12-29 the designed discriminator for that deviation was executed
+  (job `133159661`, HEAD `f9956f68c` + a read-only `TRACE_QSUM` checksum): the answer is
+  **different**, see the B.4.1 bullet below.
   Verify the exact HEAD with `git rev-parse --short HEAD`; do not treat a SHA written here as current.
 - **B.4.1 boundary residual**: L1–L3 pass on **1 zone / 1 rank**. L3 full-dev 200 steps
   (`129048798`) residual `3.2e-20`, aero `0`, all three device-path flags yes.
@@ -52,9 +54,20 @@ source and tests. A plan describes intent, not proof that a feature or test exis
   (`HipDeviceGradientInterfaceEnabled`); a viscous case keeps the full host exchange. Verified at 8 steps
   (jobs `133090982` for the discarded variant F1, `133092223` for F2): zero-state ghosts 0, no NaN, aero
   `0`, device path usable, residual `1.406e-12` vs the `1e-12` gate. Both variants show the same residual
-  curve, so what remains is independent of ghost ownership: at step 1 only res4 (w-momentum, 1.3e-7)
-  differs by 8.7e-14, then eq2/eq5 drift linearly by ~1.5e-13 per step; one zone does not show it. It was
-  masked by the NaN before. Not yet localized; **do not report the 8-zone result or an 8:1 ratio**.
+  curve, so what remains is independent of ghost ownership. The 2026-12-29 discriminator (job
+  `133159661`, stash tree `40d30556`) answered the designed question: **the two arms' q after the
+  step-1 host update already differ** — per-equation `sum/abs/max` checksums over owned cells
+  (serial host reduction, no D2H, identical code path) differ on **8/8 ranks at step 1**, first
+  visible in eq3 (w-momentum) on every rank, with eq0/eq2/eq4 joining on ranks 0/1 (and rank 7
+  max-only) at ~1e-15 relative; block LU-SGS then couples eq3 into all dq components. Free probe
+  rows from the same job localize the entry point: step-1 `timestep` is bitwise identical, while
+  `TRACE_RHS AFTER_INV` already differs at the probe cell on 8/8 ranks, `AFTER_VIS` adds differing
+  equations and `AFTER_SRC` ≈ `AFTER_VIS`; res.dat shows only res4 differing at step 1 (8.738e-14,
+  res1/2/5 bitwise equal) before res2/res5 drift linearly. One zone stays bitwise clean
+  (`3.2e-20`), so the deviation is partition-path-specific, roundoff-scale, and enters at or before
+  the inviscid residual term (device gradient or device inviscid flux). **Do not report the
+  8-zone result or an 8:1 ratio.** Note: `TRACE_QSUM` lines live in `xb/cpu.log`/`xb/hip.log`, not
+  in `trace-lines.txt` (the cluster script's grep whitelist predates the marker).
 - **Merge side effects measured on the first post-merge rebuild**: the full build passes; the CPU
   oracle's 8-zone residual differs from the 2026-11-29 run at ~1e-10 relative (geometry/CMake from
   master). Within-job two-arm gates are unaffected; do not compare residual digits across the merge.
@@ -69,15 +82,17 @@ source and tests. A plan describes intent, not proof that a feature or test exis
   backend (verified working 2026-12-28); SSH (`kseshell`/`zzeshell`) is the interactive fallback
   but is currently unavailable — the 2026-11-27 keys expired **2026-12-27** and this machine has
   no SSH config for them. Read logs via OpenAPI `logs --path`, or reinstall keys first (handoff §1).
-- **Next action (discriminate the second deviation, then fix one place, then the gate)**: add a
-  read-only per-equation `sum(q)` / `sum(|q|)` / `max(q)` checksum to the `TRACE_UPD_POST` line in
-  `UNsUpdate.cpp` and compare the two arms at step 1 with the 8-step trace job. Identical checksums mean
-  the res4 difference is a norm/reduction artifact and the drift starts after step 2 (next suspects:
-  host ghost gradients / viscous flux near interface faces); different checksums mean the step-1 RHS
-  already differs and the equations that differ point at interface vs boundary faces. Do not use
-  `ONEFLOW_UNS_STAGE_TRACE_FILE` for the HIP arm (its extra D2H mirror refresh can recreate the
-  pre-`b8c5748c7` host overwrite). After the fix: `of-nanfix-gate.slurm` 200-step three-criteria gate,
-  then the CPU five-case suite and the HIP contract test; only then update the 8-zone conclusion.
+- **Next action (bisect the step-1 residual difference by cell neighborhood, then fix one place,
+  then the gate)**: extend the checksum technique from `TRACE_QSUM` to the residual terms and
+  gradient fields at step 1 — per-equation `sum/abs/max` of `res` at the `TRACE_RHS`
+  `AFTER_INV`/`AFTER_VIS` points and of `dqdx`/`dqdy`/`dqdz`, each reduced separately for interior
+  cells, interface-adjacent owned cells, and boundary-adjacent owned cells — and rerun the 8-step
+  trace job. Interface-concentrated differences point at the ghost gradient/flux path; uniform
+  differences point at device-vs-host arithmetic order (which contradicts the bitwise-clean 1-zone
+  run and needs an input-level re-check). Do not use `ONEFLOW_UNS_STAGE_TRACE_FILE` for the HIP arm
+  (its extra D2H mirror refresh can recreate the pre-`b8c5748c7` host overwrite). After the fix:
+  `of-nanfix-gate.slurm` 200-step three-criteria gate, then the CPU five-case suite and the HIP
+  contract test; only then update the 8-zone conclusion.
 
 ## R1 status (hexin)
 

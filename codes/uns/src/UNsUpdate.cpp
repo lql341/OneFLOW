@@ -350,6 +350,56 @@ void DumpUpdateTraceLine( const char * tag, bool withProbe )
     std::cout << std::endl;
 }
 
+// Per-equation checksum of the owned q cells, printed right after the
+// post-update census.  The reduction runs serially over cells 0..nCells-1 on
+// the host in BOTH arms (the viscous flagship takes the host fallback), so
+// identical field bits produce identical sums, and 17 scientific digits
+// round-trip a binary64.  It answers the second-deviation discriminator
+// without any device download: whether the two arms' q after step 1 already
+// differ and, if so, which equations moved first.  Ghost cells are excluded
+// on purpose: the update writes owned cells only.
+void DumpQChecksum( const char * tag )
+{
+    if ( unsf.q == nullptr ) return;
+    const int nCells = ug.nCells;
+    const int nEquations = static_cast< int >( unsf.q->GetNEqu() );
+
+    // Keep the format change local so the sick-cell rows that follow are not
+    // reformatted by this line.
+    std::ios_base::fmtflags flags = std::cout.flags();
+    std::streamsize precision = std::cout.precision();
+    std::cout << std::scientific << std::setprecision( 17 );
+    std::cout << tag << " step=" << Iteration::outerSteps
+              << " inner=" << Iteration::innerSteps
+              << " rank=" << Parallel::GetPid()
+              << " zid=" << ZoneState::zid
+              << " nCells=" << nCells;
+
+    for ( int equation = 0; equation < nEquations; ++ equation )
+    {
+        const auto & values = ( * unsf.q )[ equation ];
+        const int n = std::min(
+            nCells, static_cast< int >( values.size() ) );
+        Real sum = 0.0;
+        Real absSum = 0.0;
+        Real maxValue = 0.0;
+        for ( int cell = 0; cell < n; ++ cell )
+        {
+            const Real value = values[ cell ];
+            sum += value;
+            absSum += std::fabs( value );
+            if ( cell == 0 || value > maxValue ) maxValue = value;
+        }
+        std::cout << " eq" << equation << "_sum=" << sum
+                  << " eq" << equation << "_abs=" << absSum
+                  << " eq" << equation << "_max=" << maxValue;
+    }
+    std::cout << std::endl;
+
+    std::cout.flags( flags );
+    std::cout.precision( precision );
+}
+
 // Full row of the first non-finite cell, q preferred over dq, across the
 // fields the chain reads.  The probe cell is arbitrary and will not be the
 // sick one, so this is the row that gives the onset a location; the census
@@ -561,9 +611,13 @@ void UNsUpdate::UpdateFlowField( int solverType )
     // here on top of a finite dq above means the update arithmetic itself
     // produced it; a clean q here followed by NaN at the next TRACE_UPD points
     // at the device round trip in between.
+    // The checksum line reduces the same owned cells in the same order in
+    // both arms, so it is the bit-level state comparator for the residual
+    // deviation that survives the NaN fix.
     if ( updateTrace )
     {
         DumpUpdateTraceLine( "TRACE_UPD_POST", false );
+        DumpQChecksum( "TRACE_QSUM" );
         DumpFirstSickCell( "TRACE_UPD_POST_SICK" );
         NsTraceZeroGhostCensus( "UPDATE_POST" );
     }

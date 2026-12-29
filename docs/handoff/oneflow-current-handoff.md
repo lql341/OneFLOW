@@ -18,7 +18,8 @@
 
 1. 读 `AGENTS.md`（分支模型、门禁顺序、口径纪律、工作区规则）。
 2. 打开 **Living TODO 当前切片**。当前焦点是 8 zone / 8 rank 的 L4：第 3 步 NaN 已修复（F2，见 §4），
-   residual 1.406e-12 仍 fail（门禁 1e-12），下一步是状态块里设计好的第二偏差判别实验（q 校验和两臂比对）；
+   residual 1.406e-12 仍 fail（门禁 1e-12）；第二偏差已判别（`133159661`：step 1 更新后两臂 q 已不同，
+   差异从无粘残差链进场），下一步按 cell 邻域二分定位（状态块有完整设计）；
    1 zone / 1 rank 已通过 200 步门禁。B.5.1 LU-SGS 设备化是待你拍板的性能项。
    **主线优先级只以 Living TODO 当前切片 为准**；本文只记“怎么跑”和“已经踩过的坑”，
    两边不一致时改本文，不要改 todo 的台账。
@@ -162,14 +163,25 @@ host 的 γ/visl/vist 没有设备来源。host LU-SGS 是上扫掠第一个访�
 - F1/F2 残差曲线逐位相同 ⇒ 剩余偏差与 ghost 所有权无关：step 1 只有 res4 差 8.7e-14，之后 eq2/eq5
   线性漂移 +1.5e-13/步，1 zone 没有——**第二偏差，未定位**。
 
+**2026-12-29 判别轮（HEAD `f9956f68c` + `TRACE_QSUM` 只读校验和，作业 `133159661`，b13r4n17，
+binary `b42f6a09`）**：答案=**不同**。step 1 host 更新后的 q 校验和 8/8 rank 全部不同（eq3 全员；
+eq0/eq2/4 在 rank 0/1（相对 ~1e-15），rank 7 的 eq0/eq1/eq4 仅 max 不同；64/64 个 step-rank 对有差异）。
+同作业探针行免改动补充：
+step 1 `timestep` 两臂逐位相同；`TRACE_RHS AFTER_INV` 探针 8/8 rank 已不同，`AFTER_VIS` 再增差异，
+`AFTER_SRC`≈`AFTER_VIS`；res.dat step 1 仅 res4 差 8.738e-14。结论：差异在 step 1 RHS 链
+（无粘残差项或其设备梯度输入）进场，1 zone 逐位通过 ⇒ 分区路径特有、roundoff 量级。
+证据：`evidence/gate/133159661/`；`TRACE_QSUM` 行在 `xb/cpu.log`/`xb/hip.log`（见 §5）。
+
 **状态**：NaN 根因 **Verified-fixed**（两形态互证）；8 zone 门禁 **Partial**（residual fail 1.4 倍，aero/device-path pass）。
 **不得声称 8 zone 通过、不得引用 8:1。**
 
-**下一步（Living TODO 状态块有完整设计）**：在 `UNsUpdate.cpp` 的 `TRACE_UPD_POST` 行加每方程 `sum(q)`/`sum(|q|)`/`max(q)`
-校验和（只读、无 D2H），8 步 trace 比两臂 step 1：相同 ⇒ res4 差是范数口径，去 step 2 之后找漂移；不同 ⇒
-按方程追 step 1 的 RHS（接口面 vs 边界面）。**不要用 `ONEFLOW_UNS_STAGE_TRACE_FILE` 做 HIP 臂对比**（HIP 下多一次
-D2H 镜像刷新，可能复现 `b8c5748c7` 之前的覆盖）。定位后修复一处 → `of-nanfix-gate.slurm`（200 步三判据）→
-CPU 五算例 + HIP contract test → 才更新结论。正式门禁前仍可先用 `OF_STEPS=20` 短跑。
+**下一步（Living TODO 状态块有完整设计）**：把 owned-cell 校验和推广到 `TRACE_RHS` 的
+`AFTER_INV`/`AFTER_VIS` 点与梯度场，并按邻域（内部 / 接口邻接 owned / 边界邻接 owned）分别归约，
+8 步 trace 比两臂 step 1：集中在接口邻接 ⇒ 追接口 ghost 梯度/通量；均匀分布 ⇒ 查设备 kernel
+归约顺序/FMA（与 1 zone 逐位通过矛盾时先核对两配置 kernel 输入）。**不要用
+`ONEFLOW_UNS_STAGE_TRACE_FILE` 做 HIP 臂对比**（HIP 下多一次 D2H 镜像刷新，可能复现 `b8c5748c7` 的
+覆盖）。定位后修复一处 → `of-nanfix-gate.slurm`（200 步三判据）→ CPU 五算例 + HIP contract test →
+才更新结论。正式门禁前仍可先用 `OF_STEPS=20` 短跑。
 
 ## 5. 已知坑与设计约束（只加有长期价值的）
 
@@ -279,6 +291,10 @@ CPU 五算例 + HIP contract test → 才更新结论。正式门禁前仍可先
 - **HIP 臂一旦 NaN 会 rc=1**：`ResidualTask` 的 `NotANumber` Fatal 终止 mpirun，门禁脚本 `set -e`
   直接退出，不写 `cross-backend.tsv`/`device-path.txt`。诊断作业要自行先把 `trace-lines.txt` 落盘
   （`of-nantrace.slurm` 的做法），并把二进制新鲜度绑定到新 trace 字符串（如 `TRACE_UPD_POST`）。
+- **`trace-lines.txt` 的 grep 白名单不含 `TRACE_QSUM`/新标记**：`of-nantrace.slurm` 只收集
+  `TRACE_UPD|TRACE_RHS|TRACE_LUSGS|TRACE_ZEROGHOST|non-physical state`。新增 trace 标记时要么改
+  集群脚本的 grep，要么直接从 `evidence/gate/<jobid>/xb/cpu.log` / `xb/hip.log` 提取（OpenAPI
+  `download` 可拉回）；判断二进制新鲜度时以日志里实际出现新字符串为准。
 - **快照携带 `.git_commit`**（`git stash create` 的树 sha + HEAD），`of-sync-src.sh` 会写进 `src/REVISION`，
   证据里就能对上未经提交的诊断树。
 
