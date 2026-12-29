@@ -42,8 +42,11 @@ License
 #include "DataBase.h"
 #include "FieldWrap.h"
 #include "SolverDef.h"
+#include "SweepLevelSchedule.h"
+#include "ZoneState.h"
 #include <iostream>
 #include <iomanip>
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -282,6 +285,71 @@ void ReportFaceNonFinite()
     std::cout << std::endl;
 }
 
+// B.5.1 design datum: the dependency-level census of this zone's Gauss-Seidel
+// sweep graph.  The NS LU-SGS lower/upper walks depend on smaller/larger cell
+// ids through the same faces the shared schedule utilities model, so the level
+// count printed here is the per-sweep kernel-launch budget a device port pays
+// (levels run in order on one stream; cells inside a level are independent).
+// Read-only, off unless ONEFLOW_TRACE_POINTS is set, once per grid per rank.
+void DumpSweepLevelCensus()
+{
+    if ( std::getenv( "ONEFLOW_TRACE_POINTS" ) == nullptr ) return;
+    UnsGrid * grid = Zone::GetUnsGrid();
+    if ( grid == nullptr ) return;
+    static std::set< const void * > reported;
+    if ( reported.count( grid ) != 0 ) return;
+    reported.insert( grid );
+
+    ug.Init();
+    const int nCells = ug.nCells;
+    const int nFaces = ug.nFaces;
+    if ( nCells <= 0 || nFaces <= 0 ) return;
+    const int * leftCell = ug.lcf->data();
+    const int * rightCell = ug.rcf->data();
+
+    std::vector< int > offsets;
+    std::vector< int > ids;
+    BuildCellFaceCsr(
+        leftCell, rightCell, nCells, nFaces, ug.nBFaces, offsets, ids );
+
+    std::vector< int > levelOffset[ 2 ];
+    std::vector< int > levelCells[ 2 ];
+    for ( int direction = 0; direction < 2; ++ direction )
+    {
+        ComputeSweepLevels(
+            offsets, ids, leftCell, rightCell, nCells, ug.nBFaces,
+            direction == 0, levelOffset[ direction ],
+            levelCells[ direction ] );
+        const std::vector< int > & offset = levelOffset[ direction ];
+        const int levels = static_cast< int >( offset.size() ) - 1;
+        if ( levels <= 0 ) continue;
+
+        std::vector< int > sizes( levels );
+        int smallest = nCells;
+        int largest = 0;
+        for ( int level = 0; level < levels; ++ level )
+        {
+            const int size = offset[ level + 1 ] - offset[ level ];
+            sizes[ level ] = size;
+            smallest = std::min( smallest, size );
+            largest = std::max( largest, size );
+        }
+        std::nth_element(
+            sizes.begin(), sizes.begin() + levels / 2, sizes.end() );
+        std::cout << "TRACE_LUSGS_LEVELS"
+                  << " direction=" << ( direction == 0 ? "lower" : "upper" )
+                  << " step=" << Iteration::outerSteps
+                  << " rank=" << Parallel::GetPid()
+                  << " zid=" << ZoneState::zid
+                  << " nCells=" << nCells
+                  << " nLevels=" << levels
+                  << " level_min=" << smallest
+                  << " level_median=" << sizes[ levels / 2 ]
+                  << " level_max=" << largest
+                  << std::endl;
+    }
+}
+
 }
 
 UNsLusgs::UNsLusgs()
@@ -307,6 +375,7 @@ void UNsLusgs::Init()
     ug.Init();
     nslu.Init();
     unsf.Init();
+    DumpSweepLevelCensus();
     this->CalcSpectrum();
 }
 

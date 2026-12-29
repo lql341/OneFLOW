@@ -28,7 +28,7 @@ Reading order for an accelerator task:
 Do not start by reading the whole repository, and do not trust a handoff note over the current
 source and tests. A plan describes intent, not proof that a feature or test exists.
 
-## Current accelerator status (2026-12-29, fourth round)
+## Current accelerator status (2026-12-29, fifth round)
 
 - **Branch**: `dev`, kept identical to `origin/dev`; working tree clean at the last handoff commit.
   On 2026-12-28 origin/master (`d9b1a5cef`, 2026-12-24 tip) was merged into `dev` (merge commit
@@ -41,6 +41,12 @@ source and tests. A plan describes intent, not proof that a feature or test exis
   open residual deviation. On 2026-12-29 the designed discriminator for that deviation was executed
   (job `133159661`, HEAD `f9956f68c` + a read-only `TRACE_QSUM` checksum): the answer is
   **different**, see the B.4.1 bullet below.
+  On 2026-12-29 the user re-prioritized the mainline: **the core problem is that the 3D HIP
+  arm is too slow**, so the accelerator work switched from localizing that roundoff deviation
+  to **B.5 performance: device-porting LU-SGS (~53% of HIP time) and the viscous residual
+  (~19.5%) together**. The 8-zone correctness gate stays open and must pass before any final
+  accelerator claim; performance development uses the bitwise-clean 1-zone baseline first and
+  measures both the 1-zone and 8-zone calibers.
   Verify the exact HEAD with `git rev-parse --short HEAD`; do not treat a SHA written here as current.
 - **B.4.1 boundary residual**: L1–L3 pass on **1 zone / 1 rank**. L3 full-dev 200 steps
   (`129048798`) residual `3.2e-20`, aero `0`, all three device-path flags yes.
@@ -82,17 +88,30 @@ source and tests. A plan describes intent, not proof that a feature or test exis
   backend (verified working 2026-12-28); SSH (`kseshell`/`zzeshell`) is the interactive fallback
   but is currently unavailable — the 2026-11-27 keys expired **2026-12-27** and this machine has
   no SSH config for them. Read logs via OpenAPI `logs --path`, or reinstall keys first (handoff §1).
-- **Next action (bisect the step-1 residual difference by cell neighborhood, then fix one place,
-  then the gate)**: extend the checksum technique from `TRACE_QSUM` to the residual terms and
-  gradient fields at step 1 — per-equation `sum/abs/max` of `res` at the `TRACE_RHS`
-  `AFTER_INV`/`AFTER_VIS` points and of `dqdx`/`dqdy`/`dqdz`, each reduced separately for interior
-  cells, interface-adjacent owned cells, and boundary-adjacent owned cells — and rerun the 8-step
-  trace job. Interface-concentrated differences point at the ghost gradient/flux path; uniform
-  differences point at device-vs-host arithmetic order (which contradicts the bitwise-clean 1-zone
-  run and needs an input-level re-check). Do not use `ONEFLOW_UNS_STAGE_TRACE_FILE` for the HIP arm
-  (its extra D2H mirror refresh can recreate the pre-`b8c5748c7` host overwrite). After the fix:
-  `of-nanfix-gate.slurm` 200-step three-criteria gate, then the CPU five-case suite and the HIP
-  contract test; only then update the 8-zone conclusion.
+- **Deprioritized follow-up (8-zone roundoff deviation)**: bisect the step-1 residual difference
+  by cell neighborhood (per-region checksums of `res`/gradients at the `TRACE_RHS` points);
+  the full design stays in the Living TODO status block. Do not use
+  `ONEFLOW_UNS_STAGE_TRACE_FILE` for the HIP arm (its extra D2H mirror refresh can recreate the
+  pre-`b8c5748c7` host overwrite).
+- **B.5 probe round (2026-12-29, jobs `133175342` selfcheck / `133177700` consume)**: the
+  existing-but-not-whitelisted `ONEFLOW_ENABLE_UNS_HIP_VISFLUX` device face loop is **bitwise
+  identical** to the host viscous flux on the 8-zone flagship (64/64 selfcheck summaries,
+  `differing_faces=0`, `worst_rel=0`; consuming the device result leaves every gate verdict and
+  res.dat byte-identical) and cuts `rhs_viscous` ~5.9x. The LU-SGS dependency census measured
+  **96-116 levels per 36,864-cell rank per direction** (median 200-390 cells/level), so the
+  per-level device sweep is a GO: ~1.8k launches/step is negligible against the measured
+  782/791 ms/step host sweeps. Two landmines found: `UTurbLusgs::SweepHip` is dead code in
+  production (`turblu.numberOfSweeps` is never assigned, so the `!= 1` guard always declines;
+  the real sweep count is `SweepState::nSweeps`), and `calc_time_step` still runs on the host
+  task path (~151 ms/step). `codes/uns/include/SweepLevelSchedule.h` now holds the shared
+  CSR + levelization used by the census and the upcoming NS device sweep.
+- **Next action (performance mainline, in order)**: (1) run the standard gate ladder with the
+  viscous device path consumed (200-step 1-zone full-dev; the 8-step 8-zone run is already
+  bitwise-identical), then whitelist `ONEFLOW_ENABLE_UNS_HIP_VISFLUX`; (2) build the NS
+  LU-SGS device sweep on the shared schedule (`NsLusgsSweepView`, per-level 5-equation block
+  kernel behind explicit `ONEFLOW_ENABLE_UNS_HIP_LUSGS`, in-place sweep selfcheck, 1-zone then
+  8-zone gates); (3) fix the SA sweep guard (`!= 1` -> `> 1`) as its own gated slice;
+  (4) evaluate the host `calc_time_step` on the task path.
 
 ## R1 status (hexin)
 

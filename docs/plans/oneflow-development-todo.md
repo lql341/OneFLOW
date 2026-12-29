@@ -2,7 +2,7 @@
 
 本页跟踪 [Phase Plan](oneflow-development-plan.md) 的当前切片。父项和子项沿用计划编号；更细的执行步骤记在对应子项下。当前验收完成后移出本页，将复验结论和证据索引留在计划或对应报告。
 
-## 当前状态（2026-12-29 第四轮：第二偏差已判别——step 1 更新后两臂 q 已不同）
+## 当前状态（2026-12-29 第五轮：主线切到 B.5 性能（LU-SGS+粘性），探针数据已到位）
 
 分支 `dev`，基线是 F2 修复（`f9956f68c`，NaN 根因与修复证据见 L4 小节）。2026-12-29 判别实验
 （作业 `133159661`：HEAD + `TRACE_QSUM` 诊断，stash 树 `40d30556`，binary `b42f6a09`，b13r4n17，
@@ -19,17 +19,48 @@ aero 0、device-path usable（NaN 修复保持）。**结论：第二偏差在 s
 （3.2e-20）⇒ 偏差是分区路径特有、roundoff 量级，嫌疑集中在接口邻域的设备梯度/无粘通量，而不是宏观逻辑错。**
 **8 zone 仍未通过，不得声称 8 zone 通过、不得引用 8:1。当前 SHA 以 `git rev-parse --short HEAD` 为准。**
 
-**下一步（已设计，未执行）——按 cell 邻域二分 step 1 的残差差异**：把 TRACE_QSUM 的 owned-cell 校验和
-推广到 `TRACE_RHS` 的 `AFTER_INV`/`AFTER_VIS` 点（res 每方程 `sum/abs/max`）与梯度场
-（dqdx/dqdy/dqdz），并按邻域拆分归约：内部 cell / 接口邻接 owned cell / 边界邻接 owned cell。仍用
-`of-nantrace.slurm`（`OF_STEPS=8`）跑一轮，比较两臂 step 1：
-- 差异集中在接口邻接 cell ⇒ 追接口 ghost 梯度/通量路径（host 交换 + 设备梯度 halo 的交界处）；
-- 差异均匀分布于全部 owned cell ⇒ 设备 kernel 归约顺序/FMA 与 host 不同——这与 1 zone 逐位通过矛盾，
-  需要再核对两配置下 kernel 输入是否真的逐位相同。
-坑：集群侧 `of-nantrace.slurm` 生成 `trace-lines.txt` 的 grep 白名单不含 `TRACE_QSUM`/新标记，新行要从
-`xb/cpu.log`/`xb/hip.log` 原始日志提取（下轮可顺手把标记加进脚本 grep）。
-**不要用 `ONEFLOW_UNS_STAGE_TRACE_FILE` 做 HIP 臂对比**：它在 HIP 下会额外触发一次 D2H 镜像刷新
-（arch 文档记录过"不开 STAGE_TRACE 避免诊断 D2H 污染"），可能复现 `b8c5748c7` 之前的 host 覆盖问题。
+**2026-12-29 主线切换（用户决定）**：核心问题定为「3D 算例 HIP 太慢」。加速器主线从第二偏差定位切到
+**B.5 性能线：LU-SGS（HIP 侧 ~53%）与 `rhs_viscous`（~19.5%）一起设备化**。上方的第二偏差判别结论
+保留为已记录事实；其邻域二分降级为后续/并行事项，8 zone 门禁在最终收口前仍必须过。性能开发以
+1 zone（L1–L3 逐位基线）为主验证场，1 zone / 8 zone 两个口径测速。
+
+**性能探针（2026-12-29，集群侧 `of-perfprobe.sh`，`OF_VIS_MODE=selfcheck|consume` 两轮）**：
+- `133175342`（selfcheck）：HIP 臂显式开 `ONEFLOW_ENABLE_UNS_HIP_VISFLUX=1` + selfcheck，device 与
+  host 在同一状态上各算一遍粘性通量并 in-place 比对——64/64 个 (step,rank) 摘要
+  `differing_faces=0、worst_rel=0、nonfinite=0`（**逐位一致**）；host 结果被消费，门禁三判据与基线相同。
+- `133177700`（consume，b14r3n19，binary `2b06b062`）：device 结果被真实消费——门禁三判据**逐位不变**
+  （residual 1.406153e-12、aero 0、res.dat 与判别轮逐字节相同）；stage 计时（8 步累计）
+  `rhs_viscous` 5030.64→859.07（**~5.9×**）。粘性 device kernel 本已存在（`UNsVisFlux::CalcVisFluxHip`），
+  但不在 `HipProductionPolicy.h` 生产白名单（显式 `=1` 才启用）——这就是它一直走 host 的原因。
+- **LU-SGS 分层 census（`UNsLusgs::Init` 只读打印，同作业）**：每 rank 36,864 cell，**96–116 层/方向**，
+  中位 200–390 cell/层、最大 ~940；与历史 1 zone「221 层、~1300 cell/层」按 O(n^(1/3)) 自洽。
+  launch 预算 ≈ 8 rank × 2 扫 × ~110 层 ≈ 1.8k 次/步，相对 host 扫 ~790 ms/步可忽略。
+  **B.5.1 立项判定：GO（按层并行设备化，复用 `SweepLevelSchedule.h` 的 CSR+分层）。**
+- 8 zone LU-SGS host 实测（本作业）：lower+upper 两臂几乎相同（6260 vs 6325 ms/8 步 ≈ **782/791 ms/步**），
+  零设备代码；`calc_time_step` 也在 host（~151 ms/步，两臂相同，白名单里的 resident time-step 只覆盖
+  macro-step 路径）；`lusgs_update_flowfield` ~100 ms/步（host）。
+- **两个新发现的地雷**：
+  1. **SA 设备扫是死代码**：`turblu.numberOfSweeps` 全仓库无任何赋值（全局零初始化 = 0），而
+     `UTurbLusgs::SweepHip` 的守卫是 `!= 1` ⇒ 恒拒。白名单里的 `ONEFLOW_ENABLE_UTURB_HIP_LUSGS`
+     实际从未生效；B.4.2 的「LU-SGS 接线」需把守卫改成 `> 1` 才拒绝、重新过门禁（独立切片）。
+     真实扫数来自 `SweepState::nSweeps`（TimeIntegral.cpp:54，=1）。
+  2. 探针第一版把层数打印放在 `SweepHip` 的 schedule 构建里，正因上面的死守卫从未执行——已移到
+     `UNsLusgs::Init()`（每步必经）。
+
+**下一步（顺序执行，每步一轮集群作业）**：
+1. 粘性：跑标准门禁阶梯（200 步 1 zone full-dev 三判据；8 步 8 zone 已过 = 逐位不变）→ 过则把
+   `ONEFLOW_ENABLE_UNS_HIP_VISFLUX` 加进 `HipProductionPolicy.h` 白名单 → 20/200 步 paired 测速。
+2. **LU-SGS 设备化（主构建）**：`NsLusgsSweepView` + backend 入口 + 每层 5 方程块 kernel，先显式
+   `ONEFLOW_ENABLE_UNS_HIP_LUSGS`（不进白名单）；in-place 扫 selfcheck（host 扫在副本上跑、diff dq）；
+   1 zone 8/20/200 步门禁 → 8 zone。
+3. SA 扫守卫修复（`!= 1` → `> 1`）独立切片 + 门禁（点亮一个「已完成」却从未运行的设备路径）。
+4. `calc_time_step` 在旗舰 task 路径的设备化评估（~151 ms/步）。
+
+**第二偏差邻域二分（降级为后续，原设计保留）**：把 TRACE_QSUM 的 owned-cell 校验和推广到 `TRACE_RHS`
+的 `AFTER_INV`/`AFTER_VIS` 点与梯度场，按内部 / 接口邻接 owned / 边界邻接 owned 分别归约，8 步 trace 比两臂
+step 1。坑：`of-nantrace.slurm` 的 trace-lines.txt grep 白名单不含新标记，新行要从 `xb/cpu.log`/`xb/hip.log`
+原始日志提取。**不要用 `ONEFLOW_UNS_STAGE_TRACE_FILE` 做 HIP 臂对比**（额外 D2H 镜像刷新，可能复现
+`b8c5748c7` 之前的 host 覆盖问题）。
 
 **合并后的两点事实（本轮首次在合并后 HEAD 上重建时测得）**：(1) 全量构建通过（sync 3 min +
 configure/build 4 min），`codes/accel|ns|uns|residual|implicit` 与 11-29 完全相同；
@@ -75,7 +106,8 @@ sha256）→ 作业内 `of-sync-src.sh` 解包 → `build-accel.sh --configure-o
 **当前焦点**：B.4.1 的 L1–L3（1 zone / 1 rank）已全过；8 zone / 8 rank full-dev 的第 3 步 `-nan`
 **已修复**（F2：粘性多区算例保留完整 host 接口交换），residual 从 `-nan` 降到 **1.406e-12**，距 1e-12 门禁
 还差 1.4 倍。第二偏差已判别（`133159661`）：step 1 更新后两臂 q 已不同，差异从无粘残差链进场（见 L4）。
-下一步是按 cell 邻域二分定位它；**未 pass 前不报 8:1。**
+2026-12-29 起主线按用户决定切到 **B.5 性能（LU-SGS+粘性设备化）**，第二偏差邻域二分降级为后续
+（状态块有完整设计）；**未 pass 前不报 8:1。**
 
 ## 历史基线（2026-11-22 轮次，只作对照）
 
@@ -210,7 +242,7 @@ sha256）→ 作业内 `of-sync-src.sh` 解包 → `build-accel.sh --configure-o
 > 编号说明：本节的 LU-SGS / 同步 / 多 rank 三项都属 [Phase Plan](oneflow-development-plan.md) 的
 > **B.5 隐式 LU-SGS**，用计划里的 `B.5.x`；计划中 `B.4.x` 专指 SA 湍流，不要再用 `B.4.4` 指 LU-SGS。
 
-- [ ] **B.5.1 LU-SGS 设备化（full-dev 基线已建立，待决策）**
+- [ ] **B.5.1 LU-SGS 设备化（2026-12-29 用户拍板立项，GO）**
   - **旧结论作废**：「device LU-SGS 比 host 慢 6.6%」不成立。主控 LU-SGS 至今**没有设备代码**——
     `codes/uns/src/UNsLusgs.cpp` 只有一处 `ONEFLOW_TRACE_POINTS` 调试分支提到 HIP，
     `codes/ns/src/NsLusgs.cpp` 与两个头文件对 `Hip` 的引用数为 0；所谓差异来自不同轮次的
@@ -234,15 +266,18 @@ sha256）→ 作业内 `of-sync-src.sh` 解包 → `build-accel.sh --configure-o
   - **LU-SGS 仍是 host**：HIP/CPU = 1558.92/1864.82 ≈ **0.84**（并非加速）。对照
     `rhs_inviscid` 0.03、`reconstruction` 0.01、`calc_boundary` 0.02——真正上设备的三项都是 1–2 个数量级。
   - **它现在是 HIP 侧最大的单项**（52.7%），也是唯一没上设备的大块。
-  - **next action 三选一（只能选一条）**：
-    - (a) 维持 host LU-SGS，继续优化仍走 host 的 `rhs_viscous`（HIP/CPU 0.78，575.37 ms/step，占 19.5%）与同步开销（B.5.2）
-    - (b) 立项**主控 LU-SGS device 化**（单 zone 优先，独立 milestone；当前 0 设备代码，收益上限约 52.7% 的顶层时间）
-    - (c) 先做 **A.4 宏步**，减少每步 LU-SGS 前后的 H2D/D2H 往返
-  - **建议**：(b)。理由——(a) 的剩余空间只有 `rhs_viscous` 的 22% 与同步项，(c) 的前置是 A.4 本身尚未实现；
-    而 (b) 直接作用在 52.7% 的最大项上，且主控 LU-SGS 是标量 5 方程块扫、比 SA 的单方程扫更适合按层并行。
-    立项前必须先做一次**层数测量**（历史记录 221 层、每层约 1300 单元），若层数确实上千，
-    每层一次 kernel launch 的固定开销会吃掉并行收益——这正是当初"设备更慢"传闻的来源，
-    需要先把这个数字测准再决定是否值得做。
+  - **立项判定（2026-12-29 探针 `133177700`）**：分层 census 实测每 rank 36,864 cell 为
+    **96–116 层/方向**（中位 200–390 cell/层、最大 ~940），与历史 1 zone「221 层、~1300 cell/层」
+    按 O(n^(1/3)) 自洽——**不是上千层，按层并行的 launch 开销（~1.8k 次/步）可忽略**，「设备更慢」
+    的担忧被数据否掉。设计：复用 `codes/uns/include/SweepLevelSchedule.h`（CSR+双向分层，
+    从 UTurbLusgs 抽出的同一实现）+ SA 设备扫的 per-level launch 流式串行模式，NS 侧做 5 方程块
+    cell solve；先显式 `ONEFLOW_ENABLE_UNS_HIP_LUSGS`、in-place 扫 selfcheck，再过 1 zone/8 zone 门禁。
+  - **粘性（与 LU-SGS 同一主线，2026-12-29 探针两轮）**：`UNsVisFlux::CalcVisFluxHip` 已存在但不在
+    生产白名单。selfcheck 轮（`133175342`）证明 kernel 与 host **逐位一致**（64/64 摘要
+    differing_faces=0、worst_rel=0）；consume 轮（`133177700`）device 结果被消费后门禁三判据**逐位不变**，
+    `rhs_viscous` **~5.9×**。待 200 步 1 zone 门禁后入白名单。
+  - 8 zone host LU-SGS 实测：**782/791 ms/步**（两臂相同，零设备代码）；`calc_time_step` host
+    ~151 ms/步、`lusgs_update_flowfield` ~100 ms/步——LU-SGS 之后这两个是下一个性能项。
 - [ ] **B.5.2 同步开销**：`gradient_download 206ms / v_download 116ms / v_upload 88ms / gradient_mirror 37ms`（20步累计）是为 oracle 对齐付出的回传代价，SA 常驻化后可减少。
 - [ ] **B.5.3 更长步数/多 rank**：35.19s 是 20 步含固定开销的数字，需 200+ 步、多 rank 复测端到端。
 
@@ -261,6 +296,10 @@ sha256）→ 作业内 `of-sync-src.sh` 解包 → `build-accel.sh --configure-o
   （stash 树 `40d30556`，binary `b42f6a09`）：residual 1.406e-12 fail / aero 0 / device-path usable 保持；
   step 1 更新后 q 校验和 8/8 rank 不同（eq3 全员、eq0/eq4 部分），`TRACE_RHS AFTER_INV` 探针 8/8 rank
   已不同、timestep 逐位相同。`TRACE_QSUM` 行在 `xb/cpu.log`/`xb/hip.log`，不在 `trace-lines.txt`。
+- **B.5 性能探针轮（2026-12-29，HEAD `70fc69c8d` + 层 census / visflux probe）**：
+  `evidence/gate/133175342`（selfcheck：粘性 device vs host 64/64 逐位一致）；
+  `evidence/gate/133177700`（consume：门禁逐位不变 + `rhs_viscous` ~5.9× + LU-SGS 分层 census
+  96–116 层/rank/方向 + 8 zone host LU-SGS 782/791 ms/步）。两臂 stage.tsv 在 `xb/` 下。
 - **混合路径反例（勿当基线）**：`evidence/gate/128983927-b41sym`，只设 batch allow，`gradient_kernel=0`
 - **SA 全链路**：`128693499-saport`（首版，b13r2n04）、`128694886-saport`（去无用上传后，b13r3n03）
 - 早期粘性：`xb-*` 历史作业（§5 早期记录已随 2026-11-28 文档收口删除，见下方历史快照链接）；H1/H2 与网格阶梯同理
@@ -273,6 +312,8 @@ sha256）→ 作业内 `of-sync-src.sh` 解包 → `build-accel.sh --configure-o
 `OF_STEPS` 默认 200，exit 码跟 residual verdict），`f2-gradient-viscous-multizone-gate.sh`
 （仓库内可复现门禁）、`compare_state_trace.py`（两臂 q 场比对）、`summarize-nan-trace.py`（trace 行汇总表）。路径用 runbook 的 `<workspace>`
 约定，仓库里不写账号与绝对路径。
+B.5 性能线新增 `of-perfprobe.sh`（同流程，8 步两臂 + `OF_VIS_MODE=selfcheck|consume` 控制 HIP 臂
+`ONEFLOW_ENABLE_UNS_HIP_VISFLUX`/selfcheck，产出层 census、SELFCHECK 摘要、两臂 stage.tsv 摘录）。
 
 ```bash
 SKILL=~/.agents/skills/scnet-hpc/scripts/scnet.py

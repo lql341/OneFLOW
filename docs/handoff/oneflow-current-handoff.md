@@ -19,8 +19,8 @@
 1. 读 `AGENTS.md`（分支模型、门禁顺序、口径纪律、工作区规则）。
 2. 打开 **Living TODO 当前切片**。当前焦点是 8 zone / 8 rank 的 L4：第 3 步 NaN 已修复（F2，见 §4），
    residual 1.406e-12 仍 fail（门禁 1e-12）；第二偏差已判别（`133159661`：step 1 更新后两臂 q 已不同，
-   差异从无粘残差链进场），下一步按 cell 邻域二分定位（状态块有完整设计）；
-   1 zone / 1 rank 已通过 200 步门禁。B.5.1 LU-SGS 设备化是待你拍板的性能项。
+   差异从无粘残差链进场）。**2026-12-29 起主线按用户决定切到 B.5 性能（LU-SGS+粘性设备化）**，
+   第二偏差邻域二分降级为后续（状态块有原设计）；1 zone / 1 rank 已通过 200 步门禁。
    **主线优先级只以 Living TODO 当前切片 为准**；本文只记“怎么跑”和“已经踩过的坑”，
    两边不一致时改本文，不要改 todo 的台账。
 3. 要动集群先读 §1（固定路径）与 runbook：**OpenAPI 仍是结构化提交的默认后端**（2026-12-28
@@ -175,13 +175,23 @@ step 1 `timestep` 两臂逐位相同；`TRACE_RHS AFTER_INV` 探针 8/8 rank 已
 **状态**：NaN 根因 **Verified-fixed**（两形态互证）；8 zone 门禁 **Partial**（residual fail 1.4 倍，aero/device-path pass）。
 **不得声称 8 zone 通过、不得引用 8:1。**
 
-**下一步（Living TODO 状态块有完整设计）**：把 owned-cell 校验和推广到 `TRACE_RHS` 的
-`AFTER_INV`/`AFTER_VIS` 点与梯度场，并按邻域（内部 / 接口邻接 owned / 边界邻接 owned）分别归约，
-8 步 trace 比两臂 step 1：集中在接口邻接 ⇒ 追接口 ghost 梯度/通量；均匀分布 ⇒ 查设备 kernel
-归约顺序/FMA（与 1 zone 逐位通过矛盾时先核对两配置 kernel 输入）。**不要用
-`ONEFLOW_UNS_STAGE_TRACE_FILE` 做 HIP 臂对比**（HIP 下多一次 D2H 镜像刷新，可能复现 `b8c5748c7` 的
-覆盖）。定位后修复一处 → `of-nanfix-gate.slurm`（200 步三判据）→ CPU 五算例 + HIP contract test →
-才更新结论。正式门禁前仍可先用 `OF_STEPS=20` 短跑。
+**2026-12-29 性能探针轮（`of-perfprobe.sh`，OF_VIS_MODE=selfcheck|consume）**：
+- `133175342`（selfcheck）：粘性 device kernel（`UNsVisFlux::CalcVisFluxHip`，显式
+  `ONEFLOW_ENABLE_UNS_HIP_VISFLUX=1`，不在生产白名单）与 host 同态双算 + in-place 比对：
+  64/64 摘要 `differing_faces=0、worst_rel=0`（**逐位一致**）。
+- `133177700`（consume，binary `2b06b062`）：device 结果被消费，门禁三判据与 res.dat **逐位不变**；
+  `rhs_viscous` 5030.64→859.07（8 步，**~5.9×**）；LU-SGS 分层 census：每 rank
+  **96–116 层/方向**、中位 200–390 cell/层；8 zone host LU-SGS **782/791 ms/步**（两臂相同）。
+- 地雷：`turblu.numberOfSweeps` 全仓库无赋值（=0），`UTurbLusgs::SweepHip` 守卫 `!= 1` 恒拒 ⇒
+  **SA 设备扫从未运行**（`ONEFLOW_ENABLE_UTURB_HIP_LUSGS` 白名单是 no-op）；真实扫数是
+  `SweepState::nSweeps`。另：旗舰 task 路径 `calc_time_step` 在 host（~151 ms/步）。
+
+**下一步（B.5 性能主线，顺序执行）**：1) 粘性 200 步 1 zone 门禁 → 入
+`HipProductionPolicy.h` 白名单 → paired 测速；2) **NS LU-SGS 设备扫**（共享
+`codes/uns/include/SweepLevelSchedule.h` + SA 的 per-level launch 模式，5 方程块，先显式
+`ONEFLOW_ENABLE_UNS_HIP_LUSGS` + in-place selfcheck，1 zone→8 zone 门禁）；3) SA 扫守卫修复
+（`!= 1`→`> 1`，独立切片+门禁）；4) task 路径 `calc_time_step` 设备化评估。第二偏差邻域二分
+（原设计见 Living TODO）为后续事项；**不要用 `ONEFLOW_UNS_STAGE_TRACE_FILE` 做 HIP 臂对比**。
 
 ## 5. 已知坑与设计约束（只加有长期价值的）
 
@@ -284,6 +294,9 @@ step 1 `timestep` 两臂逐位相同；`TRACE_RHS AFTER_INV` 探针 8/8 rank 已
   会造成重复作业。证据目录与作业名用 `<jobid>` 区分，不要手写实验名。
 - **`git archive` 不含 untracked 文件**：本轮新脚本没进快照，导致作业里跑不到；打包后要解包补入
   再重打，或先 `git add -N`（注意与 `stash create` 冲突）。上传后核对本地/远端 sha256。
+  2026-12-29 复踩一次（新头文件 `SweepLevelSchedule.h` 没进快照、集群构建报 `No such file`）：
+  可行解法是**完整 `git add <file>`（非 `-N`）后再 `git stash create`**，并用
+  `tar -tzf <tgz> | grep <file>` 验证后再上传。
 - **`wait --wait-timeout` 上限 600 s**：超过会以 "must be between 1 and 600" 被拒并平静返回 0，
   看起来像作业结束；长作业用多轮 `wait` 循环并读 `state` 字段判终态。
 - **`jobs` 列表有滞后**：终态作业可能仍显示 active（`COMPLETED`/`NonZeroExitCode`）、刚提交的可能
