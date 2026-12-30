@@ -1602,4 +1602,149 @@ inline void ValidateTurbSaSweepView( const TurbSaSweepView & view )
     }
 }
 
+// ---------------------------------------------------------------------------
+// NS block LU-SGS sweep (B.5.1).  One thread per cell of a dependency level;
+// the formulas are a term-for-term transcription of the host walk
+// (UNsLusgs::Solve/PrepareData/PrepareDataFacePrim/CalcViscousTerm and
+// NsLusgs::GetStandardFluxIncrement/CalcLowerChange/CalcUpperChange), see the
+// kernel in HipFluxBackend.hip.  Five equations only: the extra-equation
+// branches (nBEqu < nEqu) have no host counterpart in the mean-flow solver.
+// ---------------------------------------------------------------------------
+struct NsLusgsSweepView
+{
+    int nCells = 0;
+    int nFaces = 0;
+    int nLevels = 0;
+    // The delta planes reach into the ghost range: the upper sweep reads a
+    // boundary face's ghost delta (the ghost id is always the larger one, so
+    // CanNotUpperSolve keeps the face).  The ghost delta is constant during a
+    // sweep; the interface exchange updates it between the two sweeps.
+    int nGhostCells = 0;
+    int nEquations = 5;
+
+    // CSR over owned cells plus the per-direction level schedule, shared with
+    // the SA sweep utilities (SweepLevelSchedule.h).
+    const int * cellFaceOffsets = nullptr;
+    const int * cellFaceIds = nullptr;
+    const int * leftCell = nullptr;
+    const int * rightCell = nullptr;
+    const int * levelOffset = nullptr;
+    const int * levelCells = nullptr;
+
+    // Primitive state planes (q spans ghosts: the Roe average and the viscous
+    // radius read the neighbour, which can be a boundary or interface ghost).
+    const Real * q[ 5 ] = {};
+    // Working delta, read-modify-write, spans ghosts.
+    Real * dq[ 5 ] = {};
+    // Residual planes, owned cells only.
+    const Real * rhs[ 5 ] = {};
+    // Per-cell implicit spectral radius (unsf.impsr plane 0), owned cells.
+    const Real * implicitSpectrum = nullptr;
+    // Ghost-spanning scalar planes: gamma and both viscosities.
+    const Real * gamma = nullptr;
+    const Real * laminarViscosity = nullptr;
+    const Real * turbulentViscosity = nullptr;
+
+    // Face geometry.  The kernel derives the cell-to-neighbour orientation by
+    // negating the stored normal when the swept cell is the face's right cell,
+    // exactly as GCom::SetGeometry swaps lc/rc and reverses the normal.
+    const Real * xNormal = nullptr;
+    const Real * yNormal = nullptr;
+    const Real * zNormal = nullptr;
+    const Real * gridVelocity = nullptr;
+    const Real * faceArea = nullptr;
+    // Cell-centre coordinates and volumes span ghosts: the host reads the
+    // neighbour's centre pair and volume for the viscous spectral radius.
+    const Real * xCell = nullptr;
+    const Real * yCell = nullptr;
+    const Real * zCell = nullptr;
+    const Real * cellVolume = nullptr;
+    // Overset mask (ug.blankf): blank <= 0 zeroes the cell's delta.
+    const int * blank = nullptr;
+
+    // Model constants transcribed from NsCom/NsCtrl.
+    bool viscous = true;                 // vis_model.vismodel != 0
+    int viscousSpectrumModel = 0;        // nscom.visSRModel
+    int facePressureMode = 0;            // ns_ctrl.lusgsFacePressureMode
+    Real gammaConstant = 0.0;            // nscom.gama (viscous radius model 1)
+    Real reynolds = 0.0;
+    Real inversePrandtlLaminar = 0.0;    // nscom.oprl
+    Real inversePrandtlTurbulent = 0.0;  // nscom.oprt
+
+    bool lowerSweep = true;
+    // Multi-sweep branches carry a drhs accumulation the kernel does not
+    // reproduce; entry points must decline when this is greater than one.
+    int numberOfSweeps = 1;
+
+    const void * cacheKey = nullptr;
+};
+
+inline void ValidateNsLusgsSweepView( const NsLusgsSweepView & view )
+{
+    const char * missing = nullptr;
+    if ( view.nCells <= 0 ) missing = "nCells";
+    else if ( view.nFaces <= 0 ) missing = "nFaces";
+    else if ( view.nLevels <= 0 ) missing = "nLevels";
+    else if ( view.nGhostCells < 0 ) missing = "nGhostCells";
+    else if ( view.nEquations != 5 ) missing = "nEquations";
+    else if ( view.cellFaceOffsets == nullptr ) missing = "cellFaceOffsets";
+    else if ( view.cellFaceIds == nullptr ) missing = "cellFaceIds";
+    else if ( view.leftCell == nullptr ) missing = "leftCell";
+    else if ( view.rightCell == nullptr ) missing = "rightCell";
+    else if ( view.levelOffset == nullptr ) missing = "levelOffset";
+    else if ( view.levelCells == nullptr ) missing = "levelCells";
+    else if ( view.implicitSpectrum == nullptr ) missing = "impsr";
+    else if ( view.gamma == nullptr ) missing = "gama";
+    else if ( view.xNormal == nullptr ) missing = "xfn";
+    else if ( view.yNormal == nullptr ) missing = "yfn";
+    else if ( view.zNormal == nullptr ) missing = "zfn";
+    else if ( view.gridVelocity == nullptr ) missing = "vfn";
+    else if ( view.faceArea == nullptr ) missing = "farea";
+    else if ( view.xCell == nullptr ) missing = "xcc";
+    else if ( view.yCell == nullptr ) missing = "ycc";
+    else if ( view.zCell == nullptr ) missing = "zcc";
+    else if ( view.cellVolume == nullptr ) missing = "cvol";
+    else if ( view.blank == nullptr ) missing = "blankf";
+    else if ( view.viscous && view.laminarViscosity == nullptr )
+        missing = "visl";
+    else if ( view.viscous && view.turbulentViscosity == nullptr )
+        missing = "vist";
+    else
+    {
+        for ( int equation = 0; equation < 5; ++ equation )
+        {
+            if ( view.q[ equation ] == nullptr )
+            {
+                missing = "q";
+                break;
+            }
+            if ( view.dq[ equation ] == nullptr )
+            {
+                missing = "dq";
+                break;
+            }
+            if ( view.rhs[ equation ] == nullptr )
+            {
+                missing = "rhs";
+                break;
+            }
+        }
+    }
+    if ( missing != nullptr )
+    {
+        throw std::invalid_argument(
+            std::string( "invalid NS LU-SGS sweep view: missing " ) + missing );
+    }
+    if ( view.numberOfSweeps > 1 )
+    {
+        throw std::invalid_argument(
+            "the device NS LU-SGS sweep implements numberOfSweeps <= 1" );
+    }
+    if ( view.facePressureMode != 0 && view.facePressureMode != 1 )
+    {
+        throw std::invalid_argument(
+            "the device NS LU-SGS sweep implements face pressure modes 0/1" );
+    }
+}
+
 EndNameSpace

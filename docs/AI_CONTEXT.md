@@ -28,7 +28,7 @@ Reading order for an accelerator task:
 Do not start by reading the whole repository, and do not trust a handoff note over the current
 source and tests. A plan describes intent, not proof that a feature or test exists.
 
-## Current accelerator status (2026-12-29, fifth round)
+## Current accelerator status (2026-12-30, sixth round)
 
 - **Branch**: `dev`, kept identical to `origin/dev`; working tree clean at the last handoff commit.
   On 2026-12-28 origin/master (`d9b1a5cef`, 2026-12-24 tip) was merged into `dev` (merge commit
@@ -105,13 +105,26 @@ source and tests. A plan describes intent, not proof that a feature or test exis
   the real sweep count is `SweepState::nSweeps`), and `calc_time_step` still runs on the host
   task path (~151 ms/step). `codes/uns/include/SweepLevelSchedule.h` now holds the shared
   CSR + levelization used by the census and the upcoming NS device sweep.
-- **Next action (performance mainline, in order)**: (1) run the standard gate ladder with the
-  viscous device path consumed (200-step 1-zone full-dev; the 8-step 8-zone run is already
-  bitwise-identical), then whitelist `ONEFLOW_ENABLE_UNS_HIP_VISFLUX`; (2) build the NS
-  LU-SGS device sweep on the shared schedule (`NsLusgsSweepView`, per-level 5-equation block
-  kernel behind explicit `ONEFLOW_ENABLE_UNS_HIP_LUSGS`, in-place sweep selfcheck, 1-zone then
-  8-zone gates); (3) fix the SA sweep guard (`!= 1` -> `> 1`) as its own gated slice;
-  (4) evaluate the host `calc_time_step` on the task path.
+- **Next action (performance mainline, in order)**: (1) run the standard gate ladder for the
+  two device paths now proven bitwise on 8 zones (LU-SGS sweep and viscous flux): 200-step
+  1-zone full-dev three-criteria, CPU five-case suite, HIP contract test; (2) whitelist
+  `ONEFLOW_ENABLE_UNS_HIP_LUSGS` and `ONEFLOW_ENABLE_UNS_HIP_VISFLUX` in
+  `HipProductionPolicy.h`; (3) optimize the sweep staging/launch path (persistent buffers,
+  no per-direction level re-upload) and rerun the paired 1-zone/8-zone performance calibers;
+  (4) the SA sweep guard fix (`!= 1` -> `> 1`) and the host `calc_time_step` stay queued.
+- **NS LU-SGS device sweep (2026-12-30, jobs `133276462`/`133277039`)**: built per the plan
+  above — `NsLusgsSweepView` + `LusgsSweepLevelKernel` (term-for-term host transcription) +
+  `HipFluxBackend::CalcLusgsSweep` + `UNsLusgs::SweepHip` behind the explicit
+  `ONEFLOW_ENABLE_UNS_HIP_LUSGS`, with an in-place sweep selfcheck that reruns the extracted
+  host walk on the same inputs. **The kernel is bitwise identical to the host sweep on the
+  8-zone flagship** (128/128 selfcheck summaries, `differing=0`, `worst_rel=0`), and consuming
+  the device result leaves every gate verdict and res.dat byte-identical. Measured over 8 steps:
+  the sweeps drop 780.7 -> 200.7 ms/step (~3.9x, a conservative lower bound — the per-call
+  staging, the per-direction level re-upload and the device-wide sync across 8 ranks are all
+  unoptimized), and the HIP arm's top level reaches ~576 ms/step vs the CPU arm's ~2641 (~4.6x).
+  Build lesson: a forward-declared nested struct held by unique_ptr in a header class makes
+  GCC 16 instantiate the deleter in every including TU; since `DeviceBuffer` is already
+  complete in `HipFluxBackend.h`, the storage is defined by value there.
 
 ## R1 status (hexin)
 

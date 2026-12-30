@@ -44,6 +44,10 @@ License
 #include "SolverDef.h"
 #include "SweepLevelSchedule.h"
 #include "ZoneState.h"
+#include "HipProductionPolicy.h"
+#ifdef ONEFLOW_ENABLE_HIP
+#include "HipFluxBackend.h"
+#endif
 #include <iostream>
 #include <iomanip>
 #include <algorithm>
@@ -350,6 +354,80 @@ void DumpSweepLevelCensus()
     }
 }
 
+// Per-grid sweep schedule for the NS device LU-SGS path: the cell-face CSR
+// plus one level list per direction, rebuilt only when the grid's face arrays
+// change identity.  Same shape as the SA schedule in UTurbLusgs.cpp.
+struct NsLusgsSweepSchedule
+{
+    std::vector< int > offsets;
+    std::vector< int > ids;
+    std::vector< int > levelOffset[ 2 ];
+    std::vector< int > levelCells[ 2 ];
+    const int * cachedLeft = nullptr;
+    const int * cachedRight = nullptr;
+    int cachedCells = -1;
+    int cachedFaces = -1;
+    bool valid = false;
+};
+
+NsLusgsSweepSchedule & NsLusgsSchedule()
+{
+    static NsLusgsSweepSchedule schedule;
+    return schedule;
+}
+
+// In-place comparison of the device sweep's dq against the host walk's dq on
+// identical inputs (the selfcheck restores dq and reruns the host sweep after
+// the device one).  Both absolute and relative worst cases are reported: a
+// near-zero delta can fail a relative tolerance while its absolute difference
+// is negligible - the viscous selfcheck records that lesson.
+void ReportLusgsSelfCheck(
+    bool lowerSweep,
+    const std::vector< RealField > & deviceDq,
+    const MRField * hostDq,
+    int nCells )
+{
+    long differing = 0;
+    Real worstAbs = 0.0;
+    Real worstRel = 0.0;
+    int worstCell = -1;
+    int worstEquation = -1;
+    for ( int equation = 0; equation < 5; ++ equation )
+    {
+        const auto & host = ( * hostDq )[ equation ];
+        for ( int cId = 0; cId < nCells; ++ cId )
+        {
+            const Real device = deviceDq[ equation ][ cId ];
+            const Real hostValue = host[ cId ];
+            if ( device == hostValue ) continue;
+            const Real absDiff = std::fabs( device - hostValue );
+            const Real scale =
+                std::max( std::fabs( device ), std::fabs( hostValue ) );
+            const Real relative = scale > 0.0 ? absDiff / scale : 0.0;
+            if ( relative > 1.0e-12 ) ++ differing;
+            if ( relative > worstRel )
+            {
+                worstRel = relative;
+                worstAbs = absDiff;
+                worstCell = cId;
+                worstEquation = equation;
+            }
+        }
+    }
+    std::cout << std::setprecision( 17 );
+    std::cout << "LUSGS_SELFCHECK sweep=" << ( lowerSweep ? "lower" : "upper" )
+              << " step=" << Iteration::outerSteps
+              << " rank=" << Parallel::GetPid()
+              << " zid=" << ZoneState::zid
+              << " cells=" << nCells
+              << " differing=" << differing
+              << " worst_abs=" << worstAbs
+              << " worst_rel=" << worstRel
+              << " at_cell=" << worstCell
+              << " at_eq=" << worstEquation
+              << std::endl;
+}
+
 }
 
 UNsLusgs::UNsLusgs()
@@ -387,6 +465,12 @@ void UNsLusgs::CalcSpectrum()
 
 void UNsLusgs::LowerSweep()
 {
+    if ( this->SweepHip( true ) ) return;
+    this->HostLowerSweep();
+}
+
+void UNsLusgs::HostLowerSweep()
+{
     this->Init();
     DumpLusgsCensus( "LOWER_INIT" );
     NsTraceZeroGhostCensus( "LUSGS_LOWER_INIT" );
@@ -420,6 +504,12 @@ void UNsLusgs::LowerSweep()
 
 void UNsLusgs::UpperSweep()
 {
+    if ( this->SweepHip( false ) ) return;
+    this->HostUpperSweep();
+}
+
+void UNsLusgs::HostUpperSweep()
+{
     this->Init();
     DumpLusgsCensus( "UPPER_INIT" );
     //this->LusgsBoundary();
@@ -448,6 +538,172 @@ void UNsLusgs::UpperSweep()
         this->Update();
     }
     DumpLusgsCensus( "UPPER_END" );
+}
+
+bool UNsLusgs::SweepHip( bool lowerSweep )
+{
+#ifdef ONEFLOW_ENABLE_HIP
+    // Explicit opt-in: the feature is NOT in the HipProductionPolicy
+    // whitelist until the sweep selfcheck and the gate ladder pass, so
+    // unset still means the unchanged host walk.
+    if ( ! HipProductionFeatureEnabled( "ONEFLOW_ENABLE_UNS_HIP_LUSGS" ) )
+    {
+        return false;
+    }
+    // Five-equation mean flow only: the extra-equation branches of the host
+    // walk (nBEqu < nEqu) have no transcription in the kernel.
+    if ( nscom.nEqu != 5 ) return false;
+    // The multi-sweep branches carry a drhs accumulation the kernel does not
+    // reproduce.  Note the > 1 comparison: nslu.numberOfSweeps is never
+    // assigned anywhere, so its runtime value is 0 and must stay a valid
+    // single sweep (the SA path's "!= 1" guard is the landmine that keeps its
+    // device sweep dead).
+    if ( nslu.numberOfSweeps > 1 ) return false;
+    if ( ns_ctrl.lusgsFacePressureMode != 0
+         && ns_ctrl.lusgsFacePressureMode != 1 )
+    {
+        return false;
+    }
+
+    UnsGrid * grid = Zone::GetUnsGrid();
+    if ( grid == nullptr ) return false;
+    if ( unsf.q == nullptr || unsf.dq == nullptr || unsf.rhs == nullptr
+         || unsf.impsr == nullptr || unsf.gama == nullptr
+         || unsf.visl == nullptr || unsf.vist == nullptr
+         || ug.lcf == nullptr || ug.rcf == nullptr || ug.xfn == nullptr
+         || ug.yfn == nullptr || ug.zfn == nullptr || ug.vfn == nullptr
+         || ug.farea == nullptr || ug.xcc == nullptr || ug.ycc == nullptr
+         || ug.zcc == nullptr || ug.cvol == nullptr || ug.blankf == nullptr )
+    {
+        return false;
+    }
+
+    // Same entry work as the host walk: field pointers, the level census and
+    // the implicit spectrum (idempotent; the INIT_LUSGS task already ran it).
+    this->Init();
+    if ( nslu.nBEqu != nslu.nEqu ) return false;
+
+    const int nCells = ug.nCells;
+    const int nFaces = ug.nFaces;
+    if ( nCells <= 0 || nFaces <= 0 ) return false;
+    const int * leftCell = ug.lcf->data();
+    const int * rightCell = ug.rcf->data();
+
+    NsLusgsSweepSchedule & schedule = NsLusgsSchedule();
+    if ( ! schedule.valid
+         || schedule.cachedLeft != leftCell
+         || schedule.cachedRight != rightCell
+         || schedule.cachedCells != nCells
+         || schedule.cachedFaces != nFaces )
+    {
+        BuildCellFaceCsr(
+            leftCell, rightCell, nCells, nFaces, ug.nBFaces,
+            schedule.offsets, schedule.ids );
+        ComputeSweepLevels(
+            schedule.offsets, schedule.ids, leftCell, rightCell,
+            nCells, ug.nBFaces, true,
+            schedule.levelOffset[ 0 ], schedule.levelCells[ 0 ] );
+        ComputeSweepLevels(
+            schedule.offsets, schedule.ids, leftCell, rightCell,
+            nCells, ug.nBFaces, false,
+            schedule.levelOffset[ 1 ], schedule.levelCells[ 1 ] );
+        schedule.cachedLeft = leftCell;
+        schedule.cachedRight = rightCell;
+        schedule.cachedCells = nCells;
+        schedule.cachedFaces = nFaces;
+        schedule.valid = true;
+    }
+
+    const int direction = lowerSweep ? 0 : 1;
+    const std::vector< int > & useOffset = schedule.levelOffset[ direction ];
+    const std::vector< int > & useCells = schedule.levelCells[ direction ];
+    const int nLevels = static_cast< int >( useOffset.size() ) - 1;
+    if ( nLevels <= 0 ) return false;
+
+    NsLusgsSweepView view;
+    view.nCells = nCells;
+    view.nFaces = nFaces;
+    view.nLevels = nLevels;
+    view.nGhostCells = ug.nTCell - nCells;
+    view.nEquations = nscom.nEqu;
+    view.cellFaceOffsets = schedule.offsets.data();
+    view.cellFaceIds = schedule.ids.data();
+    view.leftCell = leftCell;
+    view.rightCell = rightCell;
+    view.levelOffset = useOffset.data();
+    view.levelCells = useCells.data();
+    for ( int equation = 0; equation < 5; ++ equation )
+    {
+        view.q[ equation ] = ( * unsf.q )[ equation ].data();
+        view.dq[ equation ] = ( * unsf.dq )[ equation ].data();
+        view.rhs[ equation ] = ( * unsf.rhs )[ equation ].data();
+    }
+    view.implicitSpectrum = ( * unsf.impsr )[ 0 ].data();
+    view.gamma = ( * unsf.gama )[ 0 ].data();
+    view.laminarViscosity = ( * unsf.visl )[ 0 ].data();
+    view.turbulentViscosity = ( * unsf.vist )[ 0 ].data();
+    view.xNormal = ug.xfn->data();
+    view.yNormal = ug.yfn->data();
+    view.zNormal = ug.zfn->data();
+    view.gridVelocity = ug.vfn->data();
+    view.faceArea = ug.farea->data();
+    view.xCell = ug.xcc->data();
+    view.yCell = ug.ycc->data();
+    view.zCell = ug.zcc->data();
+    view.cellVolume = ug.cvol->data();
+    view.blank = ug.blankf->data();
+    view.viscous = vis_model.vismodel != 0;
+    view.viscousSpectrumModel = nscom.visSRModel;
+    view.facePressureMode = ns_ctrl.lusgsFacePressureMode;
+    view.gammaConstant = nscom.gama;
+    view.reynolds = nscom.reynolds;
+    view.inversePrandtlLaminar = nscom.oprl;
+    view.inversePrandtlTurbulent = nscom.oprt;
+    view.lowerSweep = lowerSweep;
+    view.numberOfSweeps = nslu.numberOfSweeps;
+    view.cacheKey = grid;
+
+    // In-place selfcheck (ONEFLOW_LUSGS_SELFCHECK=1): snapshot dq, run the
+    // device sweep, then restore dq and rerun the unchanged host walk on the
+    // same inputs.  The host result stays the consumed one, mirroring the
+    // viscous selfcheck contract.
+    const char * selfCheck = std::getenv( "ONEFLOW_LUSGS_SELFCHECK" );
+    const bool check = selfCheck != nullptr && selfCheck[ 0 ] != '0';
+    std::vector< RealField > preDq;
+    if ( check )
+    {
+        preDq.resize( 5 );
+        for ( int equation = 0; equation < 5; ++ equation )
+        {
+            preDq[ equation ] = ( * unsf.dq )[ equation ];
+        }
+    }
+
+    HipFluxBackend::Shared().CalcLusgsSweep( view );
+
+    if ( check )
+    {
+        std::vector< RealField > deviceDq( 5 );
+        for ( int equation = 0; equation < 5; ++ equation )
+        {
+            deviceDq[ equation ] = ( * unsf.dq )[ equation ];
+            ( * unsf.dq )[ equation ] = preDq[ equation ];
+        }
+        if ( lowerSweep )
+        {
+            this->HostLowerSweep();
+        }
+        else
+        {
+            this->HostUpperSweep();
+        }
+        ReportLusgsSelfCheck( lowerSweep, deviceDq, unsf.dq, nCells );
+    }
+    return true;
+#else
+    ( void ) lowerSweep;
+    return false;
+#endif
 }
 
 void UNsLusgs::SolveLowerCell()

@@ -21,6 +21,8 @@
    residual 1.406e-12 仍 fail（门禁 1e-12）；第二偏差已判别（`133159661`：step 1 更新后两臂 q 已不同，
    差异从无粘残差链进场）。**2026-12-29 起主线按用户决定切到 B.5 性能（LU-SGS+粘性设备化）**，
    第二偏差邻域二分降级为后续（状态块有原设计）；1 zone / 1 rank 已通过 200 步门禁。
+   2026-12-30：LU-SGS 设备扫与粘性 device 路径均已在 8 zone **逐位验证**（扫 ~3.9×、粘性 ~5.9×），
+   待标准门禁阶梯后入白名单。
    **主线优先级只以 Living TODO 当前切片 为准**；本文只记“怎么跑”和“已经踩过的坑”，
    两边不一致时改本文，不要改 todo 的台账。
 3. 要动集群先读 §1（固定路径）与 runbook：**OpenAPI 仍是结构化提交的默认后端**（2026-12-28
@@ -193,6 +195,13 @@ step 1 `timestep` 两臂逐位相同；`TRACE_RHS AFTER_INV` 探针 8/8 rank 已
 （`!= 1`→`> 1`，独立切片+门禁）；4) task 路径 `calc_time_step` 设备化评估。第二偏差邻域二分
 （原设计见 Living TODO）为后续事项；**不要用 `ONEFLOW_UNS_STAGE_TRACE_FILE` 做 HIP 臂对比**。
 
+**2026-12-30 LU-SGS 设备扫首版（`133276462` selfcheck / `133277039` consume）**：
+`LusgsSweepLevelKernel`（HipFluxBackend.hip，逐项转录 host）+ `UNsLusgs::SweepHip`（显式
+`ONEFLOW_ENABLE_UNS_HIP_LUSGS`；host 循环提取为 `HostLower/UpperSweep` 供 selfcheck）。
+selfcheck **128/128 逐位一致**（`LUSGS_SELFCHECK` 行在 `xb/hip.log`）；consume 门禁与 res.dat
+**逐位不变**；扫 780.7→200.7 ms/步（**~3.9× 保守下限**，staging/launch/sync 未优化）。
+构建教训见 §5（GCC 16 的前向声明 unique_ptr 坑）。
+
 ## 5. 已知坑与设计约束（只加有长期价值的）
 
 ### Device 路径与数值
@@ -297,6 +306,11 @@ step 1 `timestep` 两臂逐位相同；`TRACE_RHS AFTER_INV` 探针 8/8 rank 已
   2026-12-29 复踩一次（新头文件 `SweepLevelSchedule.h` 没进快照、集群构建报 `No such file`）：
   可行解法是**完整 `git add <file>`（非 `-N`）后再 `git stash create`**，并用
   `tar -tzf <tgz> | grep <file>` 验证后再上传。
+- **头文件类里「前向声明嵌套 struct + `unique_ptr` 成员」在 GCC 16 下不安全**：每个只包含该头文件的
+  TU 都会实例化 deleter（`invalid application of sizeof to incomplete type`），本地 clang 不报——
+  这类错误**本地 CPU 语法检查测不出**。若该头文件里成员类型本就完整（如 `DeviceBuffer`），把嵌套
+  struct **按值定义在头文件**即可（2026-12-30 `LusgsSweepStorage` 的修法）；否则走 SA 后端的
+  「析构外置到 .hip」模式（HipTurbulenceBackend 的头不含 DeviceBuffer 才需要那样）。
 - **`wait --wait-timeout` 上限 600 s**：超过会以 "must be between 1 and 600" 被拒并平静返回 0，
   看起来像作业结束；长作业用多轮 `wait` 循环并读 `state` 字段判终态。
 - **`jobs` 列表有滞后**：终态作业可能仍显示 active（`COMPLETED`/`NonZeroExitCode`）、刚提交的可能

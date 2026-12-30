@@ -3472,6 +3472,454 @@ Real HipFluxBackend::EvaluateDeviceSutherland(
     return result;
 }
 
+// ---------------------------------------------------------------------------
+// NS block LU-SGS sweep (B.5.1).
+//
+// Term-for-term transcription of the host walk.  Every block below names the
+// host function it mirrors; do not algebraically simplify, because the gates
+// compare device and host to the bit pattern:
+//   UNsLusgs::Solve / CanNotLowerSolve / CanNotUpperSolve
+//       (codes/uns/src/UNsLusgs.cpp) - triangular face filter and data loads
+//   GCom::SetGeometry (codes/global/src/Com.cpp) - lc/rc swap + reversed
+//       normal when the swept cell is the face's right cell
+//   UNsLusgs::PrepareData / PrepareDataFacePrim - neighbour state and the
+//       Roe-averaged face state
+//   NsLusgs::CalcFaceEigenValue / GetStandardFluxIncrement
+//       (codes/ns/src/NsLusgs.cpp) - eigenvalue split and five-equation flux
+//       increment
+//   NsLusgsPolicy.cpp - split eigenvalues, linearisation weights and the
+//       five-equation increment
+//   UNsLusgs::CalcViscousTerm + TimeStepPolicy.cpp - viscous spectral radius
+//   NsLusgs::CalcLowerChange / CalcUpperChange - the per-cell solve
+// The host adds the viscous contribution to rhs0 BEFORE the inviscid dfj
+// (Solve calls CalcViscousTerm and then AddFluxIncrement); the kernel keeps
+// that order so the accumulations agree bit for bit.
+// ---------------------------------------------------------------------------
+__global__ void LusgsSweepLevelKernel(
+    const int * cellFaceOffsets,
+    const int * cellFaceIds,
+    const int * levelOffset,
+    const int * levelCells,
+    int level,
+    const int * leftCell,
+    const int * rightCell,
+    const Real * q,                 // 5 planes, stride totalCells, primitive
+    Real * dq,                      // 5 planes, stride totalCells
+    const Real * rhs,               // 5 planes, stride nCells
+    const Real * implicitSpectrum,
+    const Real * gamma,
+    const Real * laminarViscosity,
+    const Real * turbulentViscosity,
+    const Real * xNormal,
+    const Real * yNormal,
+    const Real * zNormal,
+    const Real * gridVelocity,
+    const Real * faceArea,
+    const Real * xCell,
+    const Real * yCell,
+    const Real * zCell,
+    const Real * cellVolume,
+    const int * blank,
+    int nCells,
+    int totalCells,
+    int lowerSweep,
+    int viscous,
+    int viscousSpectrumModel,
+    int facePressureMode,
+    Real gammaConstant,
+    Real reynolds,
+    Real inversePrandtlLaminar,
+    Real inversePrandtlTurbulent )
+{
+    const int begin = levelOffset[ level ];
+    const int count = levelOffset[ level + 1 ] - begin;
+    const int slotInLevel = blockIdx.x * blockDim.x + threadIdx.x;
+    if ( slotInLevel >= count ) return;
+    const int cell = levelCells[ begin + slotInLevel ];
+
+    // UNsLusgs::LowerSweep/UpperSweep overset branch: blank <= 0 zeroes the
+    // cell's delta (ZeroOversetCell followed by Update).
+    if ( blank[ cell ] <= 0 )
+    {
+        for ( int eq = 0; eq < 5; ++ eq )
+            dq[ eq * totalCells + cell ] = 0.0;
+        return;
+    }
+
+    // NsLusgs::ZeroFluxIncrement.
+    Real rhs0[ 5 ] = { 0.0, 0.0, 0.0, 0.0, 0.0 };
+
+    for ( int slot = cellFaceOffsets[ cell ];
+          slot < cellFaceOffsets[ cell + 1 ]; ++ slot )
+    {
+        const int face = cellFaceIds[ slot ];
+        const int left = leftCell[ face ];
+        const bool isLeft = left == cell;
+        const int neighbour = isLeft ? rightCell[ face ] : left;
+
+        // UNsLusgs::CanNotLowerSolve / CanNotUpperSolve, evaluated on the raw
+        // face ids before GCom::SetGeometry swaps them: the lower triangle
+        // keeps a face whose other cell has the smaller id, the upper one the
+        // larger id.  A boundary face's ghost is always the larger id, so the
+        // lower sweep skips it and the upper sweep reads its constant delta.
+        if ( lowerSweep != 0 )
+        {
+            if ( neighbour > cell ) continue;
+        }
+        else
+        {
+            if ( neighbour < cell ) continue;
+        }
+
+        // GCom::SetGeometry: when the swept cell is the face's right cell the
+        // host swaps lc/rc and reverses the normal, so afterwards lc is the
+        // cell, rc the neighbour and the normal points cell -> neighbour.
+        Real nx = xNormal[ face ];
+        Real ny = yNormal[ face ];
+        Real nz = zNormal[ face ];
+        Real vfn = gridVelocity[ face ];
+        if ( ! isLeft )
+        {
+            nx = -nx;
+            ny = -ny;
+            nz = -nz;
+            vfn = -vfn;
+        }
+        const Real area = faceArea[ face ];
+
+        // UNsLusgs::PrepareData: primj, dqj, gamma, visl and vist come from
+        // the neighbour (rc after the swap); q1 is the cell (lc).
+        const Real rhoJ = q[ neighbour ];
+        const Real uJ = q[ totalCells + neighbour ];
+        const Real vJ = q[ 2 * totalCells + neighbour ];
+        const Real wJ = q[ 3 * totalCells + neighbour ];
+        const Real pJ = q[ 4 * totalCells + neighbour ];
+        const Real gamaJ = gamma[ neighbour ];
+
+        const Real rho1 = q[ cell ];
+        const Real u1 = q[ totalCells + cell ];
+        const Real v1 = q[ 2 * totalCells + cell ];
+        const Real w1 = q[ 3 * totalCells + cell ];
+        const Real p1 = q[ 4 * totalCells + cell ];
+        const Real gl = gamma[ cell ];
+
+        Real dqj[ 5 ];
+        dqj[ 0 ] = dq[ neighbour ];
+        dqj[ 1 ] = dq[ totalCells + neighbour ];
+        dqj[ 2 ] = dq[ 2 * totalCells + neighbour ];
+        dqj[ 3 ] = dq[ 3 * totalCells + neighbour ];
+        dqj[ 4 ] = dq[ 4 * totalCells + neighbour ];
+
+        // UNsLusgs::PrepareDataFacePrim: IdealGasStaticEnthalpy +
+        // TotalEnthalpy + SQR on both sides, then RoeAverageState
+        // (RoeAverageWeights / RoeAverageComponent).
+        const Real hintL = ( gl / ( gl - 1.0 ) ) * ( p1 / rho1 );
+        const Real hintR = ( gamaJ / ( gamaJ - 1.0 ) ) * ( pJ / rhoJ );
+        const Real hl = hintL + 0.5 * ( u1 * u1 + v1 * v1 + w1 * w1 );
+        const Real hr = hintR + 0.5 * ( uJ * uJ + vJ * vJ + wJ * wJ );
+
+        const Real ratio = sqrt( rhoJ / rho1 );
+        const Real coef = 1.0 / ( 1.0 + ratio );
+        const Real rm = sqrt( rho1 * rhoJ );
+        const Real um = ( u1 + uJ * ratio ) * coef;
+        const Real vm = ( v1 + vJ * ratio ) * coef;
+        const Real wm = ( w1 + wJ * ratio ) * coef;
+        Real pm = ( p1 + pJ * ratio ) * coef;
+        const Real hm = ( hl + hr * ratio ) * coef;
+
+        // LusgsFacePressureFromMode.  Mode 0 (default) is the legacy enthalpy
+        // closure RoePressureFromTotalEnthalpy(rm, hm, SQR(um,vm,wm), gl);
+        // mode 1 keeps the Roe-weighted pressure above.
+        if ( facePressureMode == 0 )
+        {
+            pm = rm * ( hm - 0.5 * ( um * um + vm * vm + wm * wm ) )
+                * ( gl - 1.0 ) / gl;
+        }
+
+        // NsLusgs::CalcFaceEigenValue(primF): the eigenvalue bound uses the
+        // Roe-averaged state with the NEIGHBOUR's gamma (nslu.gama is loaded
+        // from rc in PrepareData).  IdealGasSoundSpeedFromPressure carries the
+        // +SMALL guard; Constant.h defines SMALL = 1e-40.
+        const Real cmF = sqrt( fabs( gamaJ * pm / ( rm + 1.0e-40 ) ) );
+        const Real vnRelF = ( um * nx + vm * ny + wm * nz ) - vfn;
+        const Real maxEigen = fabs( vnRelF ) + cmF;
+
+        // NsLusgs::GetStandardFluxIncrement: the linearisation state is the
+        // NEIGHBOUR's primitive state (primj), not the Roe average.
+        const Real cm = sqrt( fabs( gamaJ * pJ / ( rhoJ + 1.0e-40 ) ) );
+        const Real c2 = cm * cm;
+        const Real vnFluid = nx * uJ + ny * vJ + nz * wJ;
+        const Real vnRel = vnFluid - vfn;
+
+        // LusgsSplitFaceEigenvalues with signOfMatrix = -1 (both host sweeps
+        // call Solve(fId, -1)); the face bound is maxEigen on all three waves.
+        const Real lmd1 = 0.5 * ( vnRel - maxEigen );
+        const Real lmd2 = 0.5 * ( vnRel + cm - maxEigen );
+        const Real lmd3 = 0.5 * ( vnRel - cm - maxEigen );
+
+        // LusgsLinearizationWeights.
+        const Real x1 = ( lmd1 + lmd1 - lmd2 - lmd3 ) / ( c2 + c2 );
+        const Real x2 = ( lmd2 - lmd3 ) / ( cm + cm );
+
+        // RoeContinuityNormalJump.
+        const Real dc = vnFluid * dqj[ 0 ] - nx * dqj[ 1 ] - ny * dqj[ 2 ]
+            - nz * dqj[ 3 ];
+
+        // CalcDH: RoeTotalEnthalpyJump on the neighbour state with the
+        // neighbour's gamma, then the neighbour's face total enthalpy.
+        const Real ae = gamaJ - 1.0;
+        const Real speedSquaredJ = uJ * uJ + vJ * vJ + wJ * wJ;
+        Real dh = -ae * ( uJ * dqj[ 1 ] + vJ * dqj[ 2 ] + wJ * dqj[ 3 ]
+                          - dqj[ 4 ] );
+        dh += 0.5 * ae * speedSquaredJ * dqj[ 0 ];
+        const Real hmJ = ( gamaJ / ( gamaJ - 1.0 ) ) * ( pJ / rhoJ )
+            + 0.5 * speedSquaredJ;
+
+        // RoeDissipationCouplingTerms.
+        const Real term1 = dh * x1 + dc * x2;
+        const Real term2 = c2 * dc * x1 + dh * x2;
+
+        // LusgsFluxIncrementFiveEq.
+        Real dfj[ 5 ];
+        dfj[ 0 ] = ( lmd1 * dqj[ 0 ] - term1 ) * area;
+        dfj[ 1 ] = ( lmd1 * dqj[ 1 ] - uJ * term1 + nx * term2 ) * area;
+        dfj[ 2 ] = ( lmd1 * dqj[ 2 ] - vJ * term1 + ny * term2 ) * area;
+        dfj[ 3 ] = ( lmd1 * dqj[ 3 ] - wJ * term1 + nz * term2 ) * area;
+        dfj[ 4 ] = ( lmd1 * dqj[ 4 ] - hmJ * term1 + vnFluid * term2 ) * area;
+
+        // UNsLusgs::CalcViscousTerm.  LusgsFaceArithmeticMean(q1[IR],q2[IR]);
+        // the viscosities are the neighbour's (PrepareData), the constant
+        // gamma is nscom.gama and the volume is the NEIGHBOUR's (cvol[rc]).
+        if ( viscous != 0 )
+        {
+            const Real densityMid = 0.5 * ( rho1 + rhoJ );
+            const Real vislJ = laminarViscosity[ neighbour ];
+            const Real vistJ = turbulentViscosity[ neighbour ];
+            Real visrad = 0.0;
+            if ( viscousSpectrumModel == 1 )
+            {
+                // ViscousFaceSpectralRadiusModel1.
+                const Real c1v = 4.0 / 3.0 * ( vislJ + vistJ );
+                const Real c2v = gammaConstant
+                    * ( vislJ * inversePrandtlLaminar
+                        + vistJ * inversePrandtlTurbulent );
+                const Real bigger = c1v > c2v ? c1v : c2v;
+                const Real c3 = 2.0 * bigger / ( reynolds * densityMid );
+                const Real vissr = area * area * c3;
+                // LusgsViscousRadiusPerVolume.
+                visrad = vissr / cellVolume[ neighbour ];
+            }
+            else
+            {
+                const Real dist = fabs(
+                    nx * ( xCell[ neighbour ] - xCell[ cell ] )
+                    + ny * ( yCell[ neighbour ] - yCell[ cell ] )
+                    + nz * ( zCell[ neighbour ] - zCell[ cell ] ) );
+                // ViscousFaceSpectralRadiusModel2.
+                const Real c1v = 2.0 * ( vislJ + vistJ )
+                    / ( densityMid * dist * reynolds + 1.0e-40 );
+                visrad = 0.5 * c1v * area;
+            }
+            // LusgsViscousSpectrumContribution: -visrad * dq.
+            for ( int eq = 0; eq < 5; ++ eq )
+                rhs0[ eq ] += -visrad * dqj[ eq ];
+        }
+
+        // NsLusgs::AddFluxIncrement.
+        for ( int eq = 0; eq < 5; ++ eq )
+            rhs0[ eq ] += dfj[ eq ];
+    }
+
+    // NsLusgs::CalcLowerChange / CalcUpperChange, numberOfSweeps <= 1 branch.
+    // PrepareSweep loads the same radius (impsr) for every equation.
+    const Real radius = implicitSpectrum[ cell ];
+    if ( lowerSweep != 0 )
+    {
+        for ( int eq = 0; eq < 5; ++ eq )
+        {
+            Real tmp = rhs[ eq * nCells + cell ] - rhs0[ eq ];
+            tmp /= radius;
+            dq[ eq * totalCells + cell ] = tmp;
+        }
+    }
+    else
+    {
+        for ( int eq = 0; eq < 5; ++ eq )
+        {
+            Real tmp = -rhs0[ eq ];
+            tmp /= radius;
+            dq[ eq * totalCells + cell ] += tmp;
+        }
+    }
+}
+
+void HipFluxBackend::CalcLusgsSweep( const NsLusgsSweepView & view )
+{
+    ValidateNsLusgsSweepView( view );
+
+    // By-value storage declared in the header; no allocation here.
+    LusgsSweepStorage & storage = lusgsSweepStorage_;
+
+    const int nCells = view.nCells;
+    const int nFaces = view.nFaces;
+    const int nLevels = view.nLevels;
+    const int totalCells = nCells + view.nGhostCells;
+    const std::size_t cellCount = static_cast< std::size_t >( nCells );
+    const std::size_t totalCellCount =
+        static_cast< std::size_t >( totalCells );
+
+    auto uploadInt = []( DeviceBuffer< int > & buffer, const int * host,
+                         std::size_t count, const int *& key,
+                         const int * hostKey )
+    {
+        if ( key == hostKey && buffer.Size() >= count ) return;
+        buffer.CopyFromHost( host, count );
+        key = hostKey;
+    };
+    auto uploadReal = []( DeviceBuffer< Real > & buffer, const Real * host,
+                          std::size_t count, const Real *& key,
+                          const Real * hostKey )
+    {
+        if ( key == hostKey && buffer.Size() >= count ) return;
+        buffer.CopyFromHost( host, count );
+        key = hostKey;
+    };
+
+    const bool partitionChanged =
+        storage.cachedCells != nCells || storage.cachedFaces != nFaces
+        || storage.cachedLevels != nLevels
+        || storage.cachedOffsets != view.cellFaceOffsets
+        || storage.cachedIds != view.cellFaceIds
+        || storage.cachedLeftCell != view.leftCell
+        || storage.cachedRightCell != view.rightCell
+        || storage.cachedBlank != view.blank
+        || storage.cachedXNormal != view.xNormal;
+    if ( partitionChanged )
+    {
+        uploadInt( storage.cellFaceOffsets, view.cellFaceOffsets,
+                   cellCount + 1, storage.cachedOffsets, view.cellFaceOffsets );
+        uploadInt( storage.cellFaceIds, view.cellFaceIds,
+                   static_cast< std::size_t >( view.cellFaceOffsets[ nCells ] ),
+                   storage.cachedIds, view.cellFaceIds );
+        uploadInt( storage.levelOffset, view.levelOffset,
+                   static_cast< std::size_t >( nLevels ) + 1,
+                   storage.cachedLevelOffset, view.levelOffset );
+        uploadInt( storage.levelCells, view.levelCells,
+                   static_cast< std::size_t >( view.levelOffset[ nLevels ] ),
+                   storage.cachedLevelCells, view.levelCells );
+        uploadInt( storage.leftCell, view.leftCell,
+                   static_cast< std::size_t >( nFaces ),
+                   storage.cachedLeftCell, view.leftCell );
+        uploadInt( storage.rightCell, view.rightCell,
+                   static_cast< std::size_t >( nFaces ),
+                   storage.cachedRightCell, view.rightCell );
+        uploadInt( storage.blank, view.blank, cellCount,
+                   storage.cachedBlank, view.blank );
+        uploadReal( storage.xNormal, view.xNormal,
+                    static_cast< std::size_t >( nFaces ),
+                    storage.cachedXNormal, view.xNormal );
+        storage.yNormal.CopyFromHost(
+            view.yNormal, static_cast< std::size_t >( nFaces ) );
+        storage.zNormal.CopyFromHost(
+            view.zNormal, static_cast< std::size_t >( nFaces ) );
+        storage.gridVelocity.CopyFromHost(
+            view.gridVelocity, static_cast< std::size_t >( nFaces ) );
+        storage.faceArea.CopyFromHost(
+            view.faceArea, static_cast< std::size_t >( nFaces ) );
+        storage.xCell.CopyFromHost( view.xCell, totalCellCount );
+        storage.yCell.CopyFromHost( view.yCell, totalCellCount );
+        storage.zCell.CopyFromHost( view.zCell, totalCellCount );
+        storage.cellVolume.CopyFromHost( view.cellVolume, totalCellCount );
+        storage.cachedCells = nCells;
+        storage.cachedFaces = nFaces;
+        storage.cachedLevels = nLevels;
+    }
+    else
+    {
+        // The two sweep directions alternate level arrays even when the
+        // partition is unchanged; rebind those two (and the blank mask) so a
+        // direction switch never reuses the other direction's schedule.
+        uploadInt( storage.levelOffset, view.levelOffset,
+                   static_cast< std::size_t >( nLevels ) + 1,
+                   storage.cachedLevelOffset, view.levelOffset );
+        uploadInt( storage.levelCells, view.levelCells,
+                   static_cast< std::size_t >( view.levelOffset[ nLevels ] ),
+                   storage.cachedLevelCells, view.levelCells );
+        uploadInt( storage.blank, view.blank, cellCount,
+                   storage.cachedBlank, view.blank );
+    }
+
+    // Per-call state.  Equation-major staging for q, dq and rhs, matching the
+    // viscous face loop's flat plane layout; the planes are scattered back
+    // into the solver fields after the sweep.
+    std::vector< Real > qStage( 5 * totalCellCount );
+    std::vector< Real > dqStage( 5 * totalCellCount );
+    std::vector< Real > rhsStage( 5 * cellCount );
+    for ( int equation = 0; equation < 5; ++ equation )
+    {
+        std::copy( view.q[ equation ], view.q[ equation ] + totalCells,
+                   qStage.begin() + equation * totalCellCount );
+        std::copy( view.dq[ equation ], view.dq[ equation ] + totalCells,
+                   dqStage.begin() + equation * totalCellCount );
+        std::copy( view.rhs[ equation ], view.rhs[ equation ] + nCells,
+                   rhsStage.begin() + equation * cellCount );
+    }
+    storage.q.CopyFromHost( qStage.data(), 5 * totalCellCount );
+    storage.dq.CopyFromHost( dqStage.data(), 5 * totalCellCount );
+    storage.rhs.CopyFromHost( rhsStage.data(), 5 * cellCount );
+    storage.implicitSpectrum.CopyFromHost(
+        view.implicitSpectrum, cellCount );
+    storage.gamma.CopyFromHost( view.gamma, totalCellCount );
+    if ( view.viscous )
+    {
+        storage.laminarViscosity.CopyFromHost(
+            view.laminarViscosity, totalCellCount );
+        storage.turbulentViscosity.CopyFromHost(
+            view.turbulentViscosity, totalCellCount );
+    }
+
+    const int blockSize = 256;
+    const int lower = view.lowerSweep ? 1 : 0;
+    for ( int level = 0; level < nLevels; ++ level )
+    {
+        const int count = view.levelOffset[ level + 1 ]
+            - view.levelOffset[ level ];
+        if ( count <= 0 ) continue;
+        hipLaunchKernelGGL(
+            LusgsSweepLevelKernel,
+            dim3( ( count + blockSize - 1 ) / blockSize ),
+            dim3( blockSize ), 0, 0,
+            storage.cellFaceOffsets.Data(), storage.cellFaceIds.Data(),
+            storage.levelOffset.Data(), storage.levelCells.Data(), level,
+            storage.leftCell.Data(), storage.rightCell.Data(),
+            storage.q.Data(), storage.dq.Data(), storage.rhs.Data(),
+            storage.implicitSpectrum.Data(), storage.gamma.Data(),
+            view.viscous ? storage.laminarViscosity.Data() : storage.q.Data(),
+            view.viscous ? storage.turbulentViscosity.Data()
+                         : storage.q.Data(),
+            storage.xNormal.Data(), storage.yNormal.Data(),
+            storage.zNormal.Data(), storage.gridVelocity.Data(),
+            storage.faceArea.Data(), storage.xCell.Data(),
+            storage.yCell.Data(), storage.zCell.Data(),
+            storage.cellVolume.Data(), storage.blank.Data(),
+            nCells, totalCells, lower, view.viscous ? 1 : 0,
+            view.viscousSpectrumModel, view.facePressureMode,
+            view.gammaConstant, view.reynolds,
+            view.inversePrandtlLaminar, view.inversePrandtlTurbulent );
+        CheckHip( hipGetLastError(), "NS LU-SGS sweep level kernel launch" );
+    }
+    CheckHip( hipDeviceSynchronize(), "NS LU-SGS sweep kernels" );
+
+    storage.dq.CopyToHost( dqStage.data(), 5 * totalCellCount );
+    for ( int equation = 0; equation < 5; ++ equation )
+    {
+        Real * plane = view.dq[ equation ];
+        const Real * source =
+            dqStage.data() + equation * totalCellCount;
+        std::copy( source, source + totalCells, plane );
+    }
+}
+
 void HipFluxBackend::CalcLocalInviscidTimeStep(
     const CellTimeStepView & view )
 {

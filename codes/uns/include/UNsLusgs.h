@@ -33,6 +33,15 @@ public:
 public:
     void LowerSweep() override;
     void UpperSweep() override;
+    // The unchanged host walk, extracted so the device path's selfcheck can
+    // rerun it on the same inputs after the device sweep (the host result
+    // stays the consumed one).
+    void HostLowerSweep();
+    void HostUpperSweep();
+    // B.5.1: level-scheduled device sweep behind ONEFLOW_ENABLE_UNS_HIP_LUSGS
+    // (explicit opt-in, not whitelisted).  Returns false so the caller runs
+    // the host walk unchanged.
+    bool SweepHip( bool lowerSweep );
     void SingleSweep();
     void PrepareSweep();
     void Update();

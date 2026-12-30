@@ -400,6 +400,15 @@ public:
     void CalcViscousFaceFlux(
         const ViscousFluxView & view, const int * wallFaceIds );
 
+    // B.5.1: level-scheduled five-equation NS LU-SGS sweep.  Direct entry
+    // (like CalcLocalInviscidTimeStep) rather than a FluxBackend override:
+    // the only caller is the HIP production path behind the explicit
+    // ONEFLOW_ENABLE_UNS_HIP_LUSGS opt-in, and the host fallback remains the
+    // unchanged UNsLusgs walk.  The kernel is a term-for-term transcription
+    // of the host sweep; ONEFLOW_LUSGS_SELFCHECK runs both on the same state
+    // and diffs dq in place (the host result stays the consumed one).
+    void CalcLusgsSweep( const NsLusgsSweepView & view );
+
     // Single-value device mirror of SutherlandViscosityNondim
     // (codes/model/src/Sutherland.cpp), for the numeric contract test that
     // pins it to the host expression.  The nondimensional form is
@@ -670,6 +679,52 @@ private:
     // Set by RequestResidentStatusCheck(); consumed by
     // FlushRequestedResidentStatus() at the next point that already drains.
     bool statusCheckPending_ = false;
+
+    // B.5.1 NS LU-SGS sweep buffers.  Held by value and fully defined here
+    // (DeviceBuffer is already a complete member type of this class): a
+    // forward declaration plus unique_ptr made GCC 16 instantiate the deleter
+    // in translation units that never see the .hip definition.
+    struct LusgsSweepStorage
+    {
+        DeviceBuffer< int > cellFaceOffsets;
+        DeviceBuffer< int > cellFaceIds;
+        DeviceBuffer< int > levelOffset;
+        DeviceBuffer< int > levelCells;
+        DeviceBuffer< int > leftCell;
+        DeviceBuffer< int > rightCell;
+        DeviceBuffer< int > blank;
+        DeviceBuffer< Real > xNormal;
+        DeviceBuffer< Real > yNormal;
+        DeviceBuffer< Real > zNormal;
+        DeviceBuffer< Real > gridVelocity;
+        DeviceBuffer< Real > faceArea;
+        DeviceBuffer< Real > xCell;
+        DeviceBuffer< Real > yCell;
+        DeviceBuffer< Real > zCell;
+        DeviceBuffer< Real > cellVolume;
+
+        DeviceBuffer< Real > q;      // 5 planes, totalCells stride
+        DeviceBuffer< Real > dq;     // 5 planes, totalCells stride
+        DeviceBuffer< Real > rhs;    // 5 planes, nCells stride
+        DeviceBuffer< Real > implicitSpectrum;
+        DeviceBuffer< Real > gamma;
+        DeviceBuffer< Real > laminarViscosity;
+        DeviceBuffer< Real > turbulentViscosity;
+
+        const int * cachedOffsets = nullptr;
+        const int * cachedIds = nullptr;
+        const int * cachedLevelOffset = nullptr;
+        const int * cachedLevelCells = nullptr;
+        const int * cachedLeftCell = nullptr;
+        const int * cachedRightCell = nullptr;
+        const int * cachedBlank = nullptr;
+        const Real * cachedXNormal = nullptr;
+        int cachedCells = -1;
+        int cachedFaces = -1;
+        int cachedLevels = -1;
+    };
+    LusgsSweepStorage lusgsSweepStorage_;
+
     DeviceBuffer< Real > qLeft_;
     DeviceBuffer< Real > qRight_;
     DeviceBuffer< Real > xNormal_;

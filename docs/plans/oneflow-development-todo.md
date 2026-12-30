@@ -2,7 +2,7 @@
 
 本页跟踪 [Phase Plan](oneflow-development-plan.md) 的当前切片。父项和子项沿用计划编号；更细的执行步骤记在对应子项下。当前验收完成后移出本页，将复验结论和证据索引留在计划或对应报告。
 
-## 当前状态（2026-12-29 第五轮：主线切到 B.5 性能（LU-SGS+粘性），探针数据已到位）
+## 当前状态（2026-12-30 第六轮：NS LU-SGS 设备扫建成，kernel 与 host 逐位一致，~3.9×）
 
 分支 `dev`，基线是 F2 修复（`f9956f68c`，NaN 根因与修复证据见 L4 小节）。2026-12-29 判别实验
 （作业 `133159661`：HEAD + `TRACE_QSUM` 诊断，stash 树 `40d30556`，binary `b42f6a09`，b13r4n17，
@@ -56,6 +56,31 @@ aero 0、device-path usable（NaN 修复保持）。**结论：第二偏差在 s
 3. SA 扫守卫修复（`!= 1` → `> 1`）独立切片 + 门禁（点亮一个「已完成」却从未运行的设备路径）。
 4. `calc_time_step` 在旗舰 task 路径的设备化评估（~151 ms/步）。
 
+**2026-12-30 LU-SGS 设备扫首版（HEAD `932aa5ced` + 新 kernel，作业 `133276462`/`133277039`）**：
+按上面第 2 条建成——`NsLusgsSweepView`（AccelViews.h）+ `LusgsSweepLevelKernel`（HipFluxBackend.hip，
+逐项转录 host 走法并注释源函数）+ `HipFluxBackend::CalcLusgsSweep`（拓扑/几何缓存 + 每步上传）+
+`UNsLusgs::SweepHip`（显式 `ONEFLOW_ENABLE_UNS_HIP_LUSGS`，host 循环提取成 `HostLower/UpperSweep`
+供 selfcheck 复用）。守卫吸取 SA 地雷教训用 `numberOfSweeps > 1`（运行时 0 仍是单扫）。
+- **selfcheck（`133276462`，OF_LUSGS_MODE=selfcheck，binary `610dfbb8`）**：128/128 个
+  （2 扫 × 8 步 × 8 rank）`LUSGS_SELFCHECK` 摘要 `differing=0、worst_abs=0、worst_rel=0`——
+  **kernel 与 host 扫逐位一致**；host 结果被消费，门禁三判据不变。
+- **consume（`133277039`，binary `26fb830`）**：device 扫结果被真实消费，门禁三判据与 res.dat 仍
+  **逐位一致**（residual 1.406153e-12、aero 0）；stage（8 步累计）：LU-SGS 上下扫 CPU 6245.7 →
+  HIP 1605.4（**~3.9×**，780.7→200.7 ms/步）；HIP 臂顶层 ~1167 → ~576 ms/步（对 visflux-only 轮再快
+  ~2×，对 CPU 臂 ~2641 ms/步约 **4.6×**）。口径注意：8 rank/1 DCU 下 `hipDeviceSynchronize` 是设备级
+  （两扫 1121/484 ms 的不对称含跨 rank 等待），per-call staging（q/dq/rhs 等平面 + 每方向 level 重传）
+  与 ~110 launch/扫/rank 都还没优化——3.9× 是**保守下限**。
+- 构建教训：**头文件类里的前向声明 + `unique_ptr` 成员在 GCC 16 下会在每个只包含头文件的 TU 实例化
+  deleter**（本地 clang 不报）；修复 = 既然 `DeviceBuffer` 在 `HipFluxBackend.h` 已是完整类型，就把
+  storage 结构**按值定义在头文件**（SA 后端用前向声明+析构外置的模式是因为其头文件不含 DeviceBuffer）。
+
+**下一步（更新）**：
+1. LU-SGS：跑标准门禁阶梯（200 步 1 zone full-dev 三判据 + CPU 五算例 + HIP contract）→ 过则
+   `ONEFLOW_ENABLE_UNS_HIP_LUSGS` 入白名单；然后优化 staging/launch（持久缓冲、方向交替免重传）。
+2. 粘性：同一门禁阶梯后 `ONEFLOW_ENABLE_UNS_HIP_VISFLUX` 入白名单（8 步 8 zone 已逐位）。
+3. 两项都入白名单后跑 paired 性能（1 zone + 8 zone 两口径）更新 2.42× 结论。
+4. SA 扫守卫修复 + `calc_time_step` 评估照旧排队。
+
 **第二偏差邻域二分（降级为后续，原设计保留）**：把 TRACE_QSUM 的 owned-cell 校验和推广到 `TRACE_RHS`
 的 `AFTER_INV`/`AFTER_VIS` 点与梯度场，按内部 / 接口邻接 owned / 边界邻接 owned 分别归约，8 步 trace 比两臂
 step 1。坑：`of-nantrace.slurm` 的 trace-lines.txt grep 白名单不含新标记，新行要从 `xb/cpu.log`/`xb/hip.log`
@@ -107,7 +132,8 @@ sha256）→ 作业内 `of-sync-src.sh` 解包 → `build-accel.sh --configure-o
 **已修复**（F2：粘性多区算例保留完整 host 接口交换），residual 从 `-nan` 降到 **1.406e-12**，距 1e-12 门禁
 还差 1.4 倍。第二偏差已判别（`133159661`）：step 1 更新后两臂 q 已不同，差异从无粘残差链进场（见 L4）。
 2026-12-29 起主线按用户决定切到 **B.5 性能（LU-SGS+粘性设备化）**，第二偏差邻域二分降级为后续
-（状态块有完整设计）；**未 pass 前不报 8:1。**
+（状态块有完整设计）。2026-12-30：**NS LU-SGS 设备扫已建成且与 host 逐位一致（~3.9× 保守下限）**，
+粘性 device 路径已逐位验证（~5.9×）——两项待标准门禁阶梯后入白名单；**未 pass 前不报 8:1。**
 
 ## 历史基线（2026-11-22 轮次，只作对照）
 
@@ -272,6 +298,9 @@ sha256）→ 作业内 `of-sync-src.sh` 解包 → `build-accel.sh --configure-o
     的担忧被数据否掉。设计：复用 `codes/uns/include/SweepLevelSchedule.h`（CSR+双向分层，
     从 UTurbLusgs 抽出的同一实现）+ SA 设备扫的 per-level launch 流式串行模式，NS 侧做 5 方程块
     cell solve；先显式 `ONEFLOW_ENABLE_UNS_HIP_LUSGS`、in-place 扫 selfcheck，再过 1 zone/8 zone 门禁。
+  - **实现状态（2026-12-30）**：上述设计**已落地**——kernel 与 host 扫 8 zone 旗舰**逐位一致**
+    （`133276462` selfcheck 128/128），consume 模式门禁逐位不变且扫 **~3.9×**（`133277039`）。
+    剩余：标准门禁阶梯 → 入白名单 → staging/launch 优化（持久缓冲、方向交替免重传 level 数组）。
   - **粘性（与 LU-SGS 同一主线，2026-12-29 探针两轮）**：`UNsVisFlux::CalcVisFluxHip` 已存在但不在
     生产白名单。selfcheck 轮（`133175342`）证明 kernel 与 host **逐位一致**（64/64 摘要
     differing_faces=0、worst_rel=0）；consume 轮（`133177700`）device 结果被消费后门禁三判据**逐位不变**，
@@ -300,6 +329,11 @@ sha256）→ 作业内 `of-sync-src.sh` 解包 → `build-accel.sh --configure-o
   `evidence/gate/133175342`（selfcheck：粘性 device vs host 64/64 逐位一致）；
   `evidence/gate/133177700`（consume：门禁逐位不变 + `rhs_viscous` ~5.9× + LU-SGS 分层 census
   96–116 层/rank/方向 + 8 zone host LU-SGS 782/791 ms/步）。两臂 stage.tsv 在 `xb/` 下。
+- **B.5.1 LU-SGS 设备扫首版（2026-12-30，HEAD `932aa5ced` + 新 kernel）**：
+  `evidence/gate/133276462`（selfcheck：128/128 逐位一致，binary `610dfbb8`）；
+  `evidence/gate/133277039`（consume：门禁逐位不变，LU-SGS 扫 ~3.9×（780.7→200.7 ms/步），
+  HIP 顶层 ~576 ms/步 vs CPU ~2641（~4.6×），binary `26fb830`）。`LUSGS_SELFCHECK` 行在
+  `xb/hip.log`/`trace-lines.txt`。
 - **混合路径反例（勿当基线）**：`evidence/gate/128983927-b41sym`，只设 batch allow，`gradient_kernel=0`
 - **SA 全链路**：`128693499-saport`（首版，b13r2n04）、`128694886-saport`（去无用上传后，b13r3n03）
 - 早期粘性：`xb-*` 历史作业（§5 早期记录已随 2026-11-28 文档收口删除，见下方历史快照链接）；H1/H2 与网格阶梯同理
