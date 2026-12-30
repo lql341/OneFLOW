@@ -125,6 +125,20 @@ source and tests. A plan describes intent, not proof that a feature or test exis
   Build lesson: a forward-declared nested struct held by unique_ptr in a header class makes
   GCC 16 instantiate the deleter in every including TU; since `DeviceBuffer` is already
   complete in `HipFluxBackend.h`, the storage is defined by value there.
+- **Whitelist ladder complete (2026-12-30)**: the two device paths passed the standard
+  ladder and are now in the `HipProductionPolicy.h` production list (backend=HIP enables
+  them, explicit =0 still disables, the per-hook guards keep declining out-of-scope
+  configurations): the 1-zone 200-step full-dev gate passed with both consumed
+  (`133286598`: residual 2.202286e-20, aero 0, device path usable, no hook declines; the
+  sweeps drop ~2.9x and rhs_viscous ~6.8x in the same-job stage table), the CPU five-case
+  suite passed normal 5/5 and strict 5/5 (`133309028`), and the HIP contract test passed
+  (`133319666`, run from a fresh tarball extraction). Two new open items: the 1-zone CPU
+  arm ran ~4.4x slower than the 2026-11-29 baseline (~31.5 vs 7.2 s/step, consistent
+  per-cell on the 8-zone arm too) — suspect the 2026-12-28 merge's host flags/geometry or
+  node class, must be bisected before quoting any end-to-end ratio (the stage-level
+  2.9x/6.8x are same-job and solid); and the ParaStor sync swap leaves freshly-moved
+  files intermittently ENOENT on some compute nodes (workaround: run directly-executed
+  scripts from a fresh extraction, or keep all work in the sync job).
 
 ## R1 status (hexin)
 

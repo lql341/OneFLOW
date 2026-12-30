@@ -74,12 +74,33 @@ aero 0、device-path usable（NaN 修复保持）。**结论：第二偏差在 s
   deleter**（本地 clang 不报）；修复 = 既然 `DeviceBuffer` 在 `HipFluxBackend.h` 已是完整类型，就把
   storage 结构**按值定义在头文件**（SA 后端用前向声明+析构外置的模式是因为其头文件不含 DeviceBuffer）。
 
+**2026-12-30 门禁阶梯完成（两项 device 路径已全部过审入白名单）**：
+- **1 zone 200 步 full-dev 门禁（`133286598`，b13r1n04，binary `12dc9c7d`）**：residual
+  **2.202286e-20 PASS**（行 167 场 6）、aero `0`、device-path 三判据 yes、无 hook decline。
+  stage（200 步累计）：LU-SGS 扫 1,388,058→472,441 ms（**~2.9×**）、`rhs_viscous` 970,892→142,887
+  （**~6.8×**）；CPU 臂 ~105 分钟 vs HIP 臂 ~28 分钟（**~3.7×**，但见下方 CPU 臂异常）。
+- **CPU 五算例（`133309028`）**：normal **5/5 PASS** + strict **5/5 PASS**（构建自同一快照、
+  `ONEFLOW_ACCEL_BACKEND=CPU`）。
+- **HIP contract test（`133319666`，从新鲜解包目录运行）**：`preflight=0 config=0 build=0 test=0`，
+  含 GoogleTest PASSED 校验。
+- **白名单已入**（`HipProductionPolicy.h`）：`ONEFLOW_ENABLE_UNS_HIP_LUSGS` 与
+  `ONEFLOW_ENABLE_UNS_HIP_VISFLUX`——backend=HIP 即默认启用，显式 `=0` 仍可单独关闭；
+  per-hook 守卫（nEqu==5、VIS_STD、单扫、面压模式 0/1）继续兜底回退 host。
+- **新异常（待独立二分）**：1 zone CPU 臂今天 **~31.5 s/步**（历史 7.2 s/步，~4.4×），8 zone CPU 臂
+  每 cell 也一致偏慢 ~4×；嫌疑：2026-12-28 合并带入的 host flags（`-fopenacc -foffload=disable`）/
+  geometry 改动或节点类差异。**端到端 ~3.7× 含此异常（CPU 臂偏慢会高估比值）；阶段级 2.9×/6.8× 是
+  同作业同节点数据，可信。** CPU 臂慢因未定位前，不更新 2.42× 的对外结论。
+- **ParaStor 坑（本轮大量时间花在这）**：`of-sync-src.sh` 的整树换名（rm+mv）后，**部分计算节点**对
+  `src/OneFLOW` 下文件报 ENOENT（登录节点视图完好；sync 自己的 find 正常、同作业随后 ls 失败；
+  直接解包同一 tarball 到新目录则一切正常）。表现为 `euler-dcu-gtest.slurm` 内直接执行的
+  `dcu-preflight.sh` "No such file"。**workaround**：需要直接执行的脚本从新鲜解包目录跑
+  （`133319666` 的做法），或把全部工作放在 sync 同一作业内（既有 gate 脚本模式）。
+
 **下一步（更新）**：
-1. LU-SGS：跑标准门禁阶梯（200 步 1 zone full-dev 三判据 + CPU 五算例 + HIP contract）→ 过则
-   `ONEFLOW_ENABLE_UNS_HIP_LUSGS` 入白名单；然后优化 staging/launch（持久缓冲、方向交替免重传）。
-2. 粘性：同一门禁阶梯后 `ONEFLOW_ENABLE_UNS_HIP_VISFLUX` 入白名单（8 步 8 zone 已逐位）。
-3. 两项都入白名单后跑 paired 性能（1 zone + 8 zone 两口径）更新 2.42× 结论。
-4. SA 扫守卫修复 + `calc_time_step` 评估照旧排队。
+1. paired 性能（1 zone + 8 zone 两口径、白名单默认路径）+ LU-SGS staging/launch 优化
+   （持久缓冲、方向交替免重传 level 数组）。
+2. CPU 臂 4× 变慢的二分（老快照 A/B + 节点对照）——影响所有 CPU 基线数字。
+3. SA 扫守卫修复 + `calc_time_step` 评估照旧排队。
 
 **第二偏差邻域二分（降级为后续，原设计保留）**：把 TRACE_QSUM 的 owned-cell 校验和推广到 `TRACE_RHS`
 的 `AFTER_INV`/`AFTER_VIS` 点与梯度场，按内部 / 接口邻接 owned / 边界邻接 owned 分别归约，8 步 trace 比两臂
@@ -334,6 +355,10 @@ sha256）→ 作业内 `of-sync-src.sh` 解包 → `build-accel.sh --configure-o
   `evidence/gate/133277039`（consume：门禁逐位不变，LU-SGS 扫 ~3.9×（780.7→200.7 ms/步），
   HIP 顶层 ~576 ms/步 vs CPU ~2641（~4.6×），binary `26fb830`）。`LUSGS_SELFCHECK` 行在
   `xb/hip.log`/`trace-lines.txt`。
+- **B.5 白名单门禁阶梯（2026-12-30，HEAD `7cd68753d`）**：`evidence/gate/133286598`
+  （1 zone 200 步：residual 2.2e-20 pass、LU-SGS ~2.9×、粘性 ~6.8×、HIP/CPU 臂墙钟 ~3.7×）；
+  `evidence/cpu-regression/133309028`（五算例 normal/strict 5/5+5/5）；HIP contract
+  `133319666`（preflight/config/build/test 全 0，从新鲜解包目录运行）。
 - **混合路径反例（勿当基线）**：`evidence/gate/128983927-b41sym`，只设 batch allow，`gradient_kernel=0`
 - **SA 全链路**：`128693499-saport`（首版，b13r2n04）、`128694886-saport`（去无用上传后，b13r3n03）
 - 早期粘性：`xb-*` 历史作业（§5 早期记录已随 2026-11-28 文档收口删除，见下方历史快照链接）；H1/H2 与网格阶梯同理

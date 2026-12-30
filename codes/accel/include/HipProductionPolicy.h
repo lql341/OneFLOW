@@ -98,6 +98,11 @@ inline bool HipProductionFeatureEnabled( const char * legacyName )
     //   * device primitive state update plus the resident residual chain,
     //   * device local boundary model,
     //   * resident local time-step.
+    //   * the viscous face loop and the level-scheduled NS LU-SGS sweep
+    //     (2026-12-30: both are bitwise identical to the host walk on the
+    //     8-zone flagship - the in-place selfchecks report differing=0 and
+    //     worst_rel=0 on every step and rank - and the 1-zone 200-step
+    //     full-dev gate passes with them consumed, residual 2.2e-20).
     // The per-stage UseHip*/Supported guards still fall back to the host path
     // when the configuration is outside the validated scope (viscous,
     // limited, multi-grid, non-Lax-Friedrichs, more than one local grid, ...),
@@ -121,7 +126,13 @@ inline bool HipProductionFeatureEnabled( const char * legacyName )
         || std::strcmp( legacyName, "ONEFLOW_ENABLE_UTURB_HIP_UPDATE" ) == 0
         || std::strcmp( legacyName, "ONEFLOW_ENABLE_UTURB_HIP_SPECTRUM" ) == 0
         || std::strcmp( legacyName, "ONEFLOW_ENABLE_UTURB_HIP_BOUNDARY" ) == 0
-        || std::strcmp( legacyName, "ONEFLOW_ENABLE_UTURB_HIP_LUSGS" ) == 0;
+        || std::strcmp( legacyName, "ONEFLOW_ENABLE_UTURB_HIP_LUSGS" ) == 0
+        // NS viscous face loop and level-scheduled LU-SGS sweep: added
+        // 2026-12-30 after the 8-zone bitwise selfchecks and the 1-zone
+        // 200-step full-dev gate; the per-hook guards still decline any
+        // configuration outside the transcribed scope.
+        || std::strcmp( legacyName, "ONEFLOW_ENABLE_UNS_HIP_VISFLUX" ) == 0
+        || std::strcmp( legacyName, "ONEFLOW_ENABLE_UNS_HIP_LUSGS" ) == 0;
 }
 
 // Device-packed gradient interface exchange.  The send side packs the
