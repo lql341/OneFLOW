@@ -333,6 +333,12 @@ selfcheck **128/128 逐位一致**（`LUSGS_SELFCHECK` 行在 `xb/hip.log`）；
   实测 32核/1卡 ≈ **1.12×**（同作业 20 步：CPU 32 核 21,329 ms vs HIP 19,094 ms；CPU 臂带
   ~2.8× 慢速水分，修正后 CPU 反超）；HIP 32 rank 挤 1 卡比 8 rank 慢 2.1×（`gradient_mirror`
   /`calc_boundary` 随 rank 数爆炸）——**1 卡的合理 rank 数就是 8**。
+- **OpenAPI 的 `--cpus`/`--dcus` 是每节点值**（scnet.py submit 帮助文字与 GAP_NPROC=cpus×nodes）：
+  多节点作业要写 `--nodes N --cpus 32 --dcus 4`（总 32N 核 4N 卡）；写成 `--nodes 4 --cpus 128
+  --dcus 16` 会被「node configuration not available」拒（每节点 16 卡超 4 上限）。
+  2026-12-31 用此法跑成 4 节点 128 核阶梯（`133387400`）：CPU 8/16/32/64/128 核 =
+  2501/2009/1019/514/269 ms/步（100 步、zone=rank、manifest 全过）；**8核1卡 = 444.5 ms/步，
+  交叉点 ≈ 96 核纯 CPU**；32→128 核近线性（32→64 1.98×、64→128 1.91×）。
 - **`wait --wait-timeout` 上限 600 s**：超过会以 "must be between 1 and 600" 被拒并平静返回 0，
   看起来像作业结束；长作业用多轮 `wait` 循环并读 `state` 字段判终态。
 - **`jobs` 列表有滞后**：终态作业可能仍显示 active（`COMPLETED`/`NonZeroExitCode`）、刚提交的可能
