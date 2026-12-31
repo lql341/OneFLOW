@@ -409,6 +409,16 @@ public:
     // and diffs dq in place (the host result stays the consumed one).
     void CalcLusgsSweep( const NsLusgsSweepView & view );
 
+    // B.5: per-cell local time-step spectra for the viscous LU-SGS flagship
+    // task path.  Direct entry like CalcLusgsSweep, behind the explicit
+    // ONEFLOW_ENABLE_UNS_HIP_TIME_STEP_LUSGS opt-in (not whitelisted until
+    // the selfcheck and gate ladder pass).  The kernel accumulates the
+    // per-face inviscid and viscous spectral radii in the host's serial
+    // face order and forms the local time step; the min/cap pass stays on
+    // the host.  ONEFLOW_TIME_STEP_SELFCHECK reruns the host walk on the
+    // same inputs and diffs all three output fields in place.
+    void CalcTimeStepSpectrum( const TimeStepSpectrumView & view );
+
     // Single-value device mirror of SutherlandViscosityNondim
     // (codes/model/src/Sutherland.cpp), for the numeric contract test that
     // pins it to the host expression.  The nondimensional form is
@@ -724,6 +734,40 @@ private:
         int cachedLevels = -1;
     };
     LusgsSweepStorage lusgsSweepStorage_;
+
+    struct TimeStepSpectrumStorage
+    {
+        DeviceBuffer< int > cellFaceOffsets;
+        DeviceBuffer< int > cellFaceIds;
+        DeviceBuffer< int > leftCell;
+        DeviceBuffer< int > rightCell;
+        DeviceBuffer< Real > xNormal;
+        DeviceBuffer< Real > yNormal;
+        DeviceBuffer< Real > zNormal;
+        DeviceBuffer< Real > gridVelocity;
+        DeviceBuffer< Real > faceArea;
+        DeviceBuffer< Real > xCell;
+        DeviceBuffer< Real > yCell;
+        DeviceBuffer< Real > zCell;
+        DeviceBuffer< Real > cellVolume;
+
+        DeviceBuffer< Real > q;      // 5 planes, totalCells stride
+        DeviceBuffer< Real > gamma;
+        DeviceBuffer< Real > laminarViscosity;
+        DeviceBuffer< Real > turbulentViscosity;
+        DeviceBuffer< Real > inviscidSpectrum;
+        DeviceBuffer< Real > viscousSpectrum;
+        DeviceBuffer< Real > timeStep;
+
+        const int * cachedOffsets = nullptr;
+        const int * cachedIds = nullptr;
+        const int * cachedLeftCell = nullptr;
+        const int * cachedRightCell = nullptr;
+        const Real * cachedXNormal = nullptr;
+        int cachedCells = -1;
+        int cachedFaces = -1;
+    };
+    TimeStepSpectrumStorage timeStepSpectrumStorage_;
 
     DeviceBuffer< Real > qLeft_;
     DeviceBuffer< Real > qRight_;

@@ -3920,6 +3920,265 @@ void HipFluxBackend::CalcLusgsSweep( const NsLusgsSweepView & view )
     }
 }
 
+// ---------------------------------------------------------------------------
+// NS local time-step spectra (B.5, LU-SGS flagship task path).
+//
+// Term-for-term transcription of the host walk; every block names its host
+// source.  One thread per owned cell accumulates both spectral radii in
+// ascending face order - the order the serial host deposit loop produces -
+// so the sums agree bit for bit:
+//   TimeStep::CalcFaceInvSpec / PrepareData  (codes/ns/src/TimeStep.cpp)
+//   TimeStep::CalcFaceVisSpec / PrepareVisData
+//   TimeStep::CalcCellInvTimeStep / CalcCellVisTimeStep
+//   TimeStepPolicy.cpp - InviscidFaceSpectralRadius,
+//   ViscousFaceSpectralRadiusModel2/3, CellTimeStepFromSpectrum,
+//   CombineInvAndVisTimeStep
+// The min/cap pass (ModifyTimeStep) stays on the host: it is a serial scan
+// and the LU-SGS spectrum chain consumes the host fields anyway.
+// visSRModel 1 is not transcribed on purpose (the host branch reads a stale
+// nscom.gama left over from the inviscid face loop); the entry point
+// declines that model to the host walk.
+// ---------------------------------------------------------------------------
+__global__ void TimeStepSpectrumKernel(
+    const int * cellFaceOffsets,
+    const int * cellFaceIds,
+    const int * leftCell,
+    const int * rightCell,
+    const Real * q,             // 5 planes, stride totalCells, primitive
+    const Real * gamma,
+    const Real * laminarViscosity,
+    const Real * turbulentViscosity,
+    const Real * xNormal,
+    const Real * yNormal,
+    const Real * zNormal,
+    const Real * gridVelocity,
+    const Real * faceArea,
+    const Real * xCell,
+    const Real * yCell,
+    const Real * zCell,
+    const Real * cellVolume,
+    Real * inviscidSpectrum,    // owned cells
+    Real * viscousSpectrum,     // owned cells
+    Real * timeStep,            // owned cells
+    int nCells,
+    int totalCells,
+    int viscous,
+    int viscousTimeStepEnabled,
+    int viscousSpectrumModel,
+    Real reynolds,
+    Real cfl )
+{
+    const int cell = blockIdx.x * blockDim.x + threadIdx.x;
+    if ( cell >= nCells ) return;
+
+    Real invSum = 0.0;
+    Real visSum = 0.0;
+
+    for ( int slot = cellFaceOffsets[ cell ];
+          slot < cellFaceOffsets[ cell + 1 ]; ++ slot )
+    {
+        const int face = cellFaceIds[ slot ];
+        const int lc = leftCell[ face ];
+        const int rc = rightCell[ face ];
+
+        // PrepareData: q1/q2 and gama1/gama2 from the raw face sides.
+        const Real rhoL = q[ lc ];
+        const Real uL = q[ totalCells + lc ];
+        const Real vL = q[ 2 * totalCells + lc ];
+        const Real wL = q[ 3 * totalCells + lc ];
+        const Real pL = q[ 4 * totalCells + lc ];
+
+        const Real rhoR = q[ rc ];
+        const Real uR = q[ totalCells + rc ];
+        const Real vR = q[ 2 * totalCells + rc ];
+        const Real wR = q[ 3 * totalCells + rc ];
+        const Real pR = q[ 4 * totalCells + rc ];
+
+        const Real nx = xNormal[ face ];
+        const Real ny = yNormal[ face ];
+        const Real nz = zNormal[ face ];
+        const Real vfn = gridVelocity[ face ];
+        const Real area = faceArea[ face ];
+
+        // CalcFaceInvSpec: arithmetic-mean state (not the Roe average).
+        const Real gamaAvg = 0.5 * ( gamma[ lc ] + gamma[ rc ] );
+        const Real vnl = nx * uL + ny * vL + nz * wL - vfn;
+        const Real vnr = nx * uR + ny * vR + nz * wR - vfn;
+        const Real pm = 0.5 * ( pL + pR );
+        const Real rm = 0.5 * ( rhoL + rhoR );
+        // IdealGasSoundSpeedFromPressure (SMALL = 1e-40, Constant.h).
+        const Real cm = sqrt( fabs( gamaAvg * pm / ( rm + 1.0e-40 ) ) );
+        const Real vn = 0.5 * ( vnl + vnr );
+        // InviscidFaceSpectralRadius.
+        invSum += 0.5 * area * ( fabs( vn ) + cm );
+
+        if ( viscous != 0 )
+        {
+            // PrepareVisData: arithmetic-mean viscosities and face distance.
+            const Real densityMid = 0.5 * ( rhoL + rhoR );
+            const Real vislAvg =
+                0.5 * ( laminarViscosity[ lc ] + laminarViscosity[ rc ] );
+            const Real vistAvg =
+                0.5 * ( turbulentViscosity[ lc ] + turbulentViscosity[ rc ] );
+            Real faceVisSpectrum = 0.0;
+            if ( viscousSpectrumModel == 2 )
+            {
+                const Real dist = fabs(
+                    nx * ( xCell[ rc ] - xCell[ lc ] )
+                    + ny * ( yCell[ rc ] - yCell[ lc ] )
+                    + nz * ( zCell[ rc ] - zCell[ lc ] ) );
+                // ViscousFaceSpectralRadiusModel2.
+                const Real c1 = 2.0 * ( vislAvg + vistAvg )
+                    / ( densityMid * dist * reynolds + 1.0e-40 );
+                faceVisSpectrum = 0.5 * c1 * area;
+            }
+            else
+            {
+                // ViscousFaceSpectralRadiusModel3.
+                faceVisSpectrum = area * area
+                    / ( reynolds * densityMid + 1.0e-40 );
+            }
+            visSum += faceVisSpectrum;
+        }
+    }
+
+    inviscidSpectrum[ cell ] = invSum;
+    viscousSpectrum[ cell ] = visSum;
+
+    // CalcCellInvTimeStep / CalcCellVisTimeStep.
+    const Real volume = cellVolume[ cell ];
+    Real dt = cfl * volume / invSum;
+    if ( viscous != 0 && viscousTimeStepEnabled != 0 )
+    {
+        const Real visDt = cfl * volume / visSum;
+        // CombineInvAndVisTimeStep.
+        dt = dt * visDt / ( dt + visDt );
+    }
+    timeStep[ cell ] = dt;
+}
+
+void HipFluxBackend::CalcTimeStepSpectrum(
+    const TimeStepSpectrumView & view )
+{
+    ValidateTimeStepSpectrumView( view );
+
+    TimeStepSpectrumStorage & storage = timeStepSpectrumStorage_;
+    const int nCells = view.nCells;
+    const int nFaces = view.nFaces;
+    const int totalCells = nCells + view.nGhostCells;
+    const std::size_t cellCount = static_cast< std::size_t >( nCells );
+    const std::size_t totalCellCount =
+        static_cast< std::size_t >( totalCells );
+
+    auto uploadInt = []( DeviceBuffer< int > & buffer, const int * host,
+                         std::size_t count, const int *& key,
+                         const int * hostKey )
+    {
+        if ( key == hostKey && buffer.Size() >= count ) return;
+        buffer.CopyFromHost( host, count );
+        key = hostKey;
+    };
+    auto uploadReal = []( DeviceBuffer< Real > & buffer, const Real * host,
+                          std::size_t count, const Real *& key,
+                          const Real * hostKey )
+    {
+        if ( key == hostKey && buffer.Size() >= count ) return;
+        buffer.CopyFromHost( host, count );
+        key = hostKey;
+    };
+
+    const bool partitionChanged =
+        storage.cachedCells != nCells || storage.cachedFaces != nFaces
+        || storage.cachedOffsets != view.cellFaceOffsets
+        || storage.cachedIds != view.cellFaceIds
+        || storage.cachedLeftCell != view.leftCell
+        || storage.cachedRightCell != view.rightCell
+        || storage.cachedXNormal != view.xNormal;
+    if ( partitionChanged )
+    {
+        uploadInt( storage.cellFaceOffsets, view.cellFaceOffsets,
+                   cellCount + 1, storage.cachedOffsets, view.cellFaceOffsets );
+        uploadInt( storage.cellFaceIds, view.cellFaceIds,
+                   static_cast< std::size_t >( view.cellFaceOffsets[ nCells ] ),
+                   storage.cachedIds, view.cellFaceIds );
+        uploadInt( storage.leftCell, view.leftCell,
+                   static_cast< std::size_t >( nFaces ),
+                   storage.cachedLeftCell, view.leftCell );
+        uploadInt( storage.rightCell, view.rightCell,
+                   static_cast< std::size_t >( nFaces ),
+                   storage.cachedRightCell, view.rightCell );
+        uploadReal( storage.xNormal, view.xNormal,
+                    static_cast< std::size_t >( nFaces ),
+                    storage.cachedXNormal, view.xNormal );
+        storage.yNormal.CopyFromHost(
+            view.yNormal, static_cast< std::size_t >( nFaces ) );
+        storage.zNormal.CopyFromHost(
+            view.zNormal, static_cast< std::size_t >( nFaces ) );
+        storage.gridVelocity.CopyFromHost(
+            view.gridVelocity, static_cast< std::size_t >( nFaces ) );
+        storage.faceArea.CopyFromHost(
+            view.faceArea, static_cast< std::size_t >( nFaces ) );
+        storage.xCell.CopyFromHost( view.xCell, totalCellCount );
+        storage.yCell.CopyFromHost( view.yCell, totalCellCount );
+        storage.zCell.CopyFromHost( view.zCell, totalCellCount );
+        storage.cellVolume.CopyFromHost( view.cellVolume, cellCount );
+        storage.cachedCells = nCells;
+        storage.cachedFaces = nFaces;
+    }
+
+    // Per-call state: the primitive state, gamma and the viscosities change
+    // every step.  Equation-major staging for q, matching the sweep.
+    std::vector< Real > qStage( 5 * totalCellCount );
+    for ( int equation = 0; equation < 5; ++ equation )
+    {
+        std::copy( view.q[ equation ], view.q[ equation ] + totalCells,
+                   qStage.begin() + equation * totalCellCount );
+    }
+    storage.q.CopyFromHost( qStage.data(), 5 * totalCellCount );
+    storage.gamma.CopyFromHost( view.gamma, totalCellCount );
+    if ( view.viscous )
+    {
+        storage.laminarViscosity.CopyFromHost(
+            view.laminarViscosity, totalCellCount );
+        storage.turbulentViscosity.CopyFromHost(
+            view.turbulentViscosity, totalCellCount );
+    }
+
+    // Output-only buffers: allocate (grow-only) before the launch.  Without
+    // this the kernel writes through null pointers (VMFault at cell-offset
+    // addresses, job 133401947).
+    storage.inviscidSpectrum.Resize( cellCount );
+    storage.viscousSpectrum.Resize( cellCount );
+    storage.timeStep.Resize( cellCount );
+
+    const int blockSize = 256;
+    const int threads = ( nCells + blockSize - 1 ) / blockSize;
+    hipLaunchKernelGGL(
+        TimeStepSpectrumKernel,
+        dim3( threads ), dim3( blockSize ), 0, 0,
+        storage.cellFaceOffsets.Data(), storage.cellFaceIds.Data(),
+        storage.leftCell.Data(), storage.rightCell.Data(),
+        storage.q.Data(), storage.gamma.Data(),
+        view.viscous ? storage.laminarViscosity.Data() : storage.q.Data(),
+        view.viscous ? storage.turbulentViscosity.Data() : storage.q.Data(),
+        storage.xNormal.Data(), storage.yNormal.Data(),
+        storage.zNormal.Data(), storage.gridVelocity.Data(),
+        storage.faceArea.Data(), storage.xCell.Data(), storage.yCell.Data(),
+        storage.zCell.Data(), storage.cellVolume.Data(),
+        storage.inviscidSpectrum.Data(), storage.viscousSpectrum.Data(),
+        storage.timeStep.Data(),
+        nCells, totalCells, view.viscous ? 1 : 0,
+        view.viscousTimeStepEnabled ? 1 : 0, view.viscousSpectrumModel,
+        view.reynolds, view.cfl );
+    CheckHip( hipGetLastError(), "NS time-step spectrum kernel launch" );
+    CheckHip( hipDeviceSynchronize(), "NS time-step spectrum kernel" );
+
+    storage.inviscidSpectrum.CopyToHost(
+        view.inviscidSpectrum, cellCount );
+    storage.viscousSpectrum.CopyToHost( view.viscousSpectrum, cellCount );
+    storage.timeStep.CopyToHost( view.timeStep, cellCount );
+}
+
 void HipFluxBackend::CalcLocalInviscidTimeStep(
     const CellTimeStepView & view )
 {

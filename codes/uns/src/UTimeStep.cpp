@@ -49,12 +49,17 @@ License
 #include "TimeIntegral.h"
 #include "AccelRuntime.h"
 #include "HipProductionPolicy.h"
+#include "SweepLevelSchedule.h"
+#include "Parallel.h"
 #ifdef ONEFLOW_ENABLE_HIP
 #include "HipFluxBackend.h"
 #endif
 #include <cstdlib>
 #include <iostream>
+#include <iomanip>
 #include <stdexcept>
+#include <vector>
+#include <cmath>
 
 
 BeginNameSpace( ONEFLOW )
@@ -137,6 +142,214 @@ void CalcHipLocalInviscidTimeStep()
 #else
     throw std::runtime_error(
         "HIP local timestep was requested without HIP support" );
+#endif
+}
+
+// B.5: per-cell local time-step spectra for the viscous LU-SGS flagship
+// task path.  The legacy device entry above only covers the inviscid
+// MULTI_STAGE resident chain; the flagship pays the serial host face loops
+// (calc_time_step was 151 ms/step at 8 zones, the largest single HIP-side
+// host stage after the sweep port).  One device thread per owned cell
+// reproduces the host's serial deposit order (ascending face id per cell),
+// so the outputs agree bit for bit.
+bool HipFlagshipSpectrumRequested()
+{
+    return HipProductionFeatureEnabled(
+        "ONEFLOW_ENABLE_UNS_HIP_TIME_STEP_LUSGS" );
+}
+
+bool HipFlagshipSpectrumSupported()
+{
+#ifndef ONEFLOW_ENABLE_HIP
+    return false;
+#else
+    AccelRuntime & runtime = AccelRuntime::Instance();
+    return runtime.IsInitialized()
+        && runtime.Backend().Kind() == AccelBackendKind::HIP
+        && SolverState::solverType == NS_SOLVER
+        && GridState::gridLevel == 0
+        && GridState::nGrids == 1
+        && nscom.nEqu == 5
+        && nscom.chemModel == 0
+        && nscom.nTModel == 1
+        && vis_model.vismodel != 0
+        && nscom.timestepModel == 0
+        && ctrl.idualtime == 0
+        && ( nscom.visSRModel == 2 || nscom.visSRModel == 3 )
+        && ug.nCells > 0
+        && ug.nFaces > 0;
+#endif
+}
+
+// Cell-face CSR cached by identity, the same contract the LU-SGS sweep and
+// the gradient kernels use.
+struct TimeStepCsr
+{
+    std::vector< int > offsets;
+    std::vector< int > ids;
+    const int * cachedLeft = nullptr;
+    const int * cachedRight = nullptr;
+    int cachedCells = -1;
+    int cachedFaces = -1;
+    bool valid = false;
+};
+
+TimeStepCsr & TimeStepCsrCache()
+{
+    static TimeStepCsr cache;
+    return cache;
+}
+
+// In-place comparison of the device outputs against a rerun of the unchanged
+// host walk on the same inputs.  The host result stays the consumed one.
+void ReportTimeStepSelfCheck(
+    const std::vector< Real > & deviceInvsr,
+    const std::vector< Real > & deviceVissr,
+    const std::vector< Real > & deviceTimeStep,
+    const MRField * invsr,
+    const MRField * vissr,
+    const MRField * timestep,
+    int nCells )
+{
+    const auto report = [ & ]( const char * name,
+        const std::vector< Real > & device, const MRField * hostField )
+    {
+        long differing = 0;
+        Real worstAbs = 0.0;
+        Real worstRel = 0.0;
+        int worstCell = -1;
+        const auto & host = ( * hostField )[ 0 ];
+        for ( int cId = 0; cId < nCells; ++ cId )
+        {
+            const Real hostValue = host[ cId ];
+            const Real deviceValue = device[ cId ];
+            if ( hostValue == deviceValue ) continue;
+            const Real absDiff = std::fabs( hostValue - deviceValue );
+            const Real scale =
+                std::max( std::fabs( hostValue ), std::fabs( deviceValue ) );
+            const Real relative = scale > 0.0 ? absDiff / scale : 0.0;
+            if ( relative > 1.0e-12 ) ++ differing;
+            if ( relative > worstRel )
+            {
+                worstRel = relative;
+                worstAbs = absDiff;
+                worstCell = cId;
+            }
+        }
+        std::cout << std::setprecision( 17 );
+        std::cout << "TIMESTEP_SELFCHECK field=" << name
+                  << " step=" << Iteration::outerSteps
+                  << " rank=" << Parallel::GetPid()
+                  << " zid=" << ZoneState::zid
+                  << " cells=" << nCells
+                  << " differing=" << differing
+                  << " worst_abs=" << worstAbs
+                  << " worst_rel=" << worstRel
+                  << " at_cell=" << worstCell
+                  << std::endl;
+    };
+    report( "invsr", deviceInvsr, invsr );
+    report( "vissr", deviceVissr, vissr );
+    report( "timestep", deviceTimeStep, timestep );
+}
+
+bool CalcHipFlagshipSpectrum(
+    bool selfCheck,
+    std::vector< Real > & snapInvsr,
+    std::vector< Real > & snapVissr )
+{
+#ifdef ONEFLOW_ENABLE_HIP
+    UnsGrid * grid = Zone::GetUnsGrid();
+    if ( grid == nullptr ) return false;
+    if ( unsf.q == nullptr || unsf.gama == nullptr
+         || unsf.visl == nullptr || unsf.vist == nullptr
+         || unsf.invsr == nullptr || unsf.vissr == nullptr
+         || unsf.timestep == nullptr
+         || ug.lcf == nullptr || ug.rcf == nullptr || ug.xfn == nullptr
+         || ug.yfn == nullptr || ug.zfn == nullptr || ug.vfn == nullptr
+         || ug.farea == nullptr || ug.xcc == nullptr || ug.ycc == nullptr
+         || ug.zcc == nullptr || ug.cvol == nullptr )
+    {
+        return false;
+    }
+
+    const int nCells = ug.nCells;
+    const int nFaces = ug.nFaces;
+    if ( nCells <= 0 || nFaces <= 0 ) return false;
+    const int * leftCell = ug.lcf->data();
+    const int * rightCell = ug.rcf->data();
+
+    TimeStepCsr & csr = TimeStepCsrCache();
+    if ( ! csr.valid
+         || csr.cachedLeft != leftCell
+         || csr.cachedRight != rightCell
+         || csr.cachedCells != nCells
+         || csr.cachedFaces != nFaces )
+    {
+        BuildCellFaceCsr(
+            leftCell, rightCell, nCells, nFaces, ug.nBFaces,
+            csr.offsets, csr.ids );
+        csr.cachedLeft = leftCell;
+        csr.cachedRight = rightCell;
+        csr.cachedCells = nCells;
+        csr.cachedFaces = nFaces;
+        csr.valid = true;
+    }
+
+    TimeStepSpectrumView view;
+    view.nCells = nCells;
+    view.nFaces = nFaces;
+    view.nGhostCells = ug.nTCell - nCells;
+    view.nEquations = nscom.nEqu;
+    view.cellFaceOffsets = csr.offsets.data();
+    view.cellFaceIds = csr.ids.data();
+    view.leftCell = leftCell;
+    view.rightCell = rightCell;
+    for ( int equation = 0; equation < 5; ++ equation )
+    {
+        view.q[ equation ] = ( * unsf.q )[ equation ].data();
+    }
+    view.gamma = ( * unsf.gama )[ 0 ].data();
+    view.laminarViscosity = ( * unsf.visl )[ 0 ].data();
+    view.turbulentViscosity = ( * unsf.vist )[ 0 ].data();
+    view.xNormal = ug.xfn->data();
+    view.yNormal = ug.yfn->data();
+    view.zNormal = ug.zfn->data();
+    view.gridVelocity = ug.vfn->data();
+    view.faceArea = ug.farea->data();
+    view.xCell = ug.xcc->data();
+    view.yCell = ug.ycc->data();
+    view.zCell = ug.zcc->data();
+    view.cellVolume = ug.cvol->data();
+    view.inviscidSpectrum = ( * unsf.invsr )[ 0 ].data();
+    view.viscousSpectrum = ( * unsf.vissr )[ 0 ].data();
+    view.timeStep = ( * unsf.timestep )[ 0 ].data();
+    view.viscous = vis_model.vismodel != 0;
+    view.viscousTimeStepEnabled = nscom.visTimeStepModel > 0;
+    view.viscousSpectrumModel = nscom.visSRModel;
+    view.reynolds = nscom.reynolds;
+    view.cfl = Iteration::cfl;
+    view.cacheKey = grid;
+
+    HipFluxBackend::Shared().CalcTimeStepSpectrum( view );
+
+    // In selfcheck mode snapshot the spectra now; the caller reruns the host
+    // walk, which recomputes all three fields from the unchanged inputs.
+    if ( selfCheck )
+    {
+        snapInvsr.assign(
+            ( * unsf.invsr )[ 0 ].begin(),
+            ( * unsf.invsr )[ 0 ].begin() + nCells );
+        snapVissr.assign(
+            ( * unsf.vissr )[ 0 ].begin(),
+            ( * unsf.vissr )[ 0 ].begin() + nCells );
+    }
+    return true;
+#else
+    ( void ) selfCheck;
+    ( void ) snapInvsr;
+    ( void ) snapVissr;
+    return false;
 #endif
 }
 
@@ -244,6 +457,47 @@ void UTimeStep::CalcTimeStep()
     {
         CalcHipLocalInviscidTimeStep();
         return;
+    }
+
+    // B.5: the viscous LU-SGS flagship spectrum + local time step.  Explicit
+    // opt-in only (not whitelisted until the selfcheck and gates pass).
+    bool useHipFlagshipSpectrum = HipFlagshipSpectrumRequested();
+    if ( useHipFlagshipSpectrum && ! HipFlagshipSpectrumSupported() )
+    {
+        useHipFlagshipSpectrum = false;
+    }
+    if ( useHipFlagshipSpectrum )
+    {
+        const char * selfCheckEnv =
+            std::getenv( "ONEFLOW_TIME_STEP_SELFCHECK" );
+        const bool selfCheck =
+            selfCheckEnv != nullptr && selfCheckEnv[ 0 ] != '0';
+        std::vector< Real > snapInvsr;
+        std::vector< Real > snapVissr;
+        if ( ! CalcHipFlagshipSpectrum(
+                 selfCheck, snapInvsr, snapVissr ) )
+        {
+            useHipFlagshipSpectrum = false;
+        }
+        else
+        {
+            // The min/cap pass stays on the host: serial scan, and the
+            // LU-SGS spectrum chain consumes the host fields anyway.
+            this->ModifyTimeStep();
+            if ( selfCheck )
+            {
+                std::vector< Real > snapTimeStep(
+                    ( * unsf.timestep )[ 0 ].begin(),
+                    ( * unsf.timestep )[ 0 ].begin() + ug.nCells );
+                // The unchanged host walk; its result stays the consumed one.
+                this->CalcSpectrumField();
+                this->CalcLocalTimeStep();
+                ReportTimeStepSelfCheck(
+                    snapInvsr, snapVissr, snapTimeStep,
+                    unsf.invsr, unsf.vissr, unsf.timestep, ug.nCells );
+            }
+            return;
+        }
     }
 
     this->CalcSpectrumField();

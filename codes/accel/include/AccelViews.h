@@ -1747,4 +1747,119 @@ inline void ValidateNsLusgsSweepView( const NsLusgsSweepView & view )
     }
 }
 
+// ---------------------------------------------------------------------------
+// NS local time-step spectra (B.5, LU-SGS flagship task path).  One thread
+// per owned cell accumulates the per-face inviscid and viscous spectral radii
+// in ascending face order - the same order the serial host deposit loop
+// produces - and then forms the local time step.  The formulas transcribe
+// TimeStep::CalcFaceInvSpec / CalcFaceVisSpec / CalcCellInvTimeStep /
+// CalcCellVisTimeStep; the min/cap pass (ModifyTimeStep) stays on the host
+// because the LU-SGS spectrum chain consumes the host fields anyway.
+// visSRModel 1 is deliberately NOT transcribed: the host model-1 branch
+// reads nscom.gama left over from the inviscid face loop (a stale-global
+// quirk that a per-cell kernel cannot reproduce faithfully); the flagship
+// uses model 2.  The entry point declines model 1 to the host walk.
+// ---------------------------------------------------------------------------
+struct TimeStepSpectrumView
+{
+    int nCells = 0;
+    int nFaces = 0;
+    int nEquations = 5;
+    int nGhostCells = 0;
+
+    // CSR over owned cells, ascending face order per cell.
+    const int * cellFaceOffsets = nullptr;
+    const int * cellFaceIds = nullptr;
+    const int * leftCell = nullptr;
+    const int * rightCell = nullptr;
+
+    // Primitive state (ghost-spanning: faces read both sides) and the
+    // ghost-spanning gamma / viscosity planes.
+    const Real * q[ 5 ] = {};
+    const Real * gamma = nullptr;
+    const Real * laminarViscosity = nullptr;
+    const Real * turbulentViscosity = nullptr;
+
+    // Face geometry and cell-centre coordinates (ghost-spanning for the
+    // viscous distance), owned cell volumes for the time step.
+    const Real * xNormal = nullptr;
+    const Real * yNormal = nullptr;
+    const Real * zNormal = nullptr;
+    const Real * gridVelocity = nullptr;
+    const Real * faceArea = nullptr;
+    const Real * xCell = nullptr;
+    const Real * yCell = nullptr;
+    const Real * zCell = nullptr;
+    const Real * cellVolume = nullptr;
+
+    // Outputs, owned extent, downloaded into the solver fields.
+    Real * inviscidSpectrum = nullptr;
+    Real * viscousSpectrum = nullptr;
+    Real * timeStep = nullptr;
+
+    // Model constants (NsCom): the viscous branches only run when the case
+    // is viscous and its vis time-step model is enabled, exactly as the host.
+    bool viscous = true;               // vis_model.vismodel != 0
+    bool viscousTimeStepEnabled = true; // nscom.visTimeStepModel > 0
+    int viscousSpectrumModel = 2;      // nscom.visSRModel (2 or 3 supported)
+    Real reynolds = 0.0;
+    Real cfl = 0.0;
+
+    const void * cacheKey = nullptr;
+};
+
+inline void ValidateTimeStepSpectrumView( const TimeStepSpectrumView & view )
+{
+    const char * missing = nullptr;
+    if ( view.nCells <= 0 ) missing = "nCells";
+    else if ( view.nFaces <= 0 ) missing = "nFaces";
+    else if ( view.nGhostCells < 0 ) missing = "nGhostCells";
+    else if ( view.nEquations != 5 ) missing = "nEquations";
+    else if ( view.cellFaceOffsets == nullptr ) missing = "cellFaceOffsets";
+    else if ( view.cellFaceIds == nullptr ) missing = "cellFaceIds";
+    else if ( view.leftCell == nullptr ) missing = "leftCell";
+    else if ( view.rightCell == nullptr ) missing = "rightCell";
+    else if ( view.gamma == nullptr ) missing = "gama";
+    else if ( view.xNormal == nullptr ) missing = "xfn";
+    else if ( view.yNormal == nullptr ) missing = "yfn";
+    else if ( view.zNormal == nullptr ) missing = "zfn";
+    else if ( view.gridVelocity == nullptr ) missing = "vfn";
+    else if ( view.faceArea == nullptr ) missing = "farea";
+    else if ( view.xCell == nullptr ) missing = "xcc";
+    else if ( view.yCell == nullptr ) missing = "ycc";
+    else if ( view.zCell == nullptr ) missing = "zcc";
+    else if ( view.cellVolume == nullptr ) missing = "cvol";
+    else if ( view.inviscidSpectrum == nullptr ) missing = "invsr";
+    else if ( view.viscousSpectrum == nullptr ) missing = "vissr";
+    else if ( view.timeStep == nullptr ) missing = "timestep";
+    else if ( view.viscous && view.laminarViscosity == nullptr )
+        missing = "visl";
+    else if ( view.viscous && view.turbulentViscosity == nullptr )
+        missing = "vist";
+    else
+    {
+        for ( int equation = 0; equation < 5; ++ equation )
+        {
+            if ( view.q[ equation ] == nullptr )
+            {
+                missing = "q";
+                break;
+            }
+        }
+    }
+    if ( missing != nullptr )
+    {
+        throw std::invalid_argument(
+            std::string( "invalid time-step spectrum view: missing " )
+            + missing );
+    }
+    if ( view.viscous
+         && view.viscousSpectrumModel != 2
+         && view.viscousSpectrumModel != 3 )
+    {
+        throw std::invalid_argument(
+            "the device time step implements visSRModel 2/3 only" );
+    }
+}
+
 EndNameSpace
