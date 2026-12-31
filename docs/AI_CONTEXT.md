@@ -117,19 +117,39 @@ source and tests. A plan describes intent, not proof that a feature or test exis
   to the -O0 build and every device selfcheck stays at `worst_rel=0`, while the CPU 8-core
   host stages run ~11x faster. **Every CPU baseline and CPU/GPU ratio quoted before this
   date (8-core 2501 ms/step, the 8/16/32/64/128-core ladder, the 96-core crossover,
-  5.6x for 8 cores vs 1 DCU) is void.** Release-basis 8-zone/8-rank numbers (jobs
-  `133411999`, `133413563`): HIP ~139 ms/step (wall 10.8 s / 100 steps) vs CPU 8 cores
-  ~566 ms/step (wall 55.5 s), ~4-5x; the CPU arm carries a 296 ms/step straggler in one
-  zone's host boundary stage (the other seven ranks wait in `interface_host_mpi`), so the
-  balanced ratio is ~2-2.5x. The Release ladder for 32/64/128 cores was still running in
-  job `133413563` when this was written; read its stdout/evidence before quoting.
-- **Next action (performance mainline, in order)**: (1) finish the Release-basis CPU
-  ladder (`133413563`) and rewrite the Living TODO table; (2) run the standard ladder for the
-  time-step and update device paths and whitelist them; (3) cut the LU-SGS launch/staging
-  cost (~110 tiny level launches per sweep per rank; persistent kernel with a device-side
-  global barrier or a HIP graph replay are the candidates) and the viscous stage's host
-  overhead (host temperature gradient ~12 ms/step, flux download/assembly ~10 ms/step);
-  (4) attribute the CPU-arm boundary straggler (zone 3, `boundary_calc_face_bc` 296 ms/step).
+  5.6x for 8 cores vs 1 DCU) is void.** Release-basis ladder (job `133413563`, 4 nodes /
+  128 logical cores, 100 steps per rung, one zone per rank, build flags
+  recorded): CPU 8/16/32/64/128 cores = 555 / 335 / 208 / 130 / 79 ms/step; HIP
+  8 ranks on 1 DCU = 108 ms/step. The 8-core-vs-1-DCU ratio is **5.1x** and
+  one DCU is worth **~90-110 logical CPU cores**. Compute excluding the
+  boundary stage scales linearly from 16 cores up (2.00x / 2.07x / 1.99x per
+  doubling); only 8->16 is sublinear (1.26x, per-cell costs of the residual
+  and LU-SGS stages rise once 16 ranks share a node and then stay flat).
+  **Correction of the "zone 3 straggler"**: the CPU arm's
+  `boundary_calc_face_bc` cost is a partition- and optimization-independent
+  **~0.97 s/step for the whole grid** carried by half of the zones (g8: ranks
+  2/3/4/5 at 242/284/238/201 ms/step; per-rank sums 967-976 ms/step at every
+  rung; the 1-zone -O0 run shows the same 965 ms/step, and the Release 1-zone
+  gate 1,018 ms/step). It is not compiler-optimizable arithmetic; which BC
+  family owns it is the next probe. The merged max-over-ranks stage table had
+  made it look like a single slow zone - attribution needs the per-rank
+  tables. HIP rungs with >=16 ranks per card (730-1,026 s per 100 steps) are
+  contention data, not multi-card results; Release-basis 8-ranks-per-card
+  multi-card numbers are still unmeasured.
+- **Next action (performance mainline, in order)**: (0) finish the standard
+  ladder for the time-step and flow-field update device paths (job
+  `133420348`: 8-zone selfcheck and 1-zone 200-step gate passed with both
+  consumed through the whitelist entry; CPU five-case and HIP contract still
+  running when this was written) and keep the whitelist entry only if all
+  four legs pass; (1) attribute the
+  boundary BC cost by BC family (per-family stage split + face census +
+  `LD_PRELOAD` pow timing, cluster script `of-bcprobe.sh`) - it decides
+  whether an 8-core CPU is 555 or 261 ms/step and whether one DCU is ~100 or
+  ~40 cores; (2) cut the LU-SGS launch/staging cost (~110 tiny level launches
+  per sweep per rank; two sweeps = 57 ms/step, the largest HIP stage) and the
+  viscous stage's host overhead (`rhs_viscous` ~30 ms/step); (3) measure the
+  Release-basis multi-card ladder at 8 ranks per card; (4) bisect the 8-zone
+  roundoff deviation (design kept in the Living TODO).
   The SA sweep guard fix is deferred: the LU-SGS task chain has no `SOL_TURB`, so the SA
   device sweep has no production consumer.
 - **NS LU-SGS device sweep (2026-12-30, jobs `133276462`/`133277039`)**: built per the plan
@@ -159,7 +179,8 @@ source and tests. A plan describes intent, not proof that a feature or test exis
   the ParaStor sync swap leaves freshly-moved
   files intermittently ENOENT on some compute nodes (workaround: run directly-executed
   scripts from a fresh extraction, or keep all work in the sync job).
-- **32-core vs 1-DCU measured (2026-12-31, job `133385503`)**: the cluster QOS enforces
+- **32-core vs 1-DCU measured (2026-12-31, job `133385503`; -O0 host build, so
+  every number below is void - kept only for the method)**: the cluster QOS enforces
   cpu:dcu <= 8:1 (9 CPUs + 1 DCU is rejected at submission), so the job requested 32
   CPUs + 4 DCUs and pinned every HIP rank to one device via HIP_VISIBLE_DEVICES=0; the
   32-zone fixture was generated and verified in-job (MULTIZONE_FIXTURE_PASS). Result

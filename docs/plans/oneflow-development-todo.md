@@ -63,8 +63,10 @@ aero 0、device-path usable（NaN 修复保持）。**结论：第二偏差在 s
    每次扫的 q/dq/rhs 上传（~5.7 MB/rank/扫）可改绑常驻 q/双向 level 缓存。
 8. 粘性阶段 host 开销 ~28 ms/步：host 温度梯度 `ut_grad`（~12 ms，可直接复用 device Green-Gauss，
    nEqu=1 跑 tempr）、`v_upload/v_download` + `flux_assembly`（~10 ms，面通量留在设备上直接累加进 residual）。
-9. CPU 臂 zone 3 边界 straggler（296 ms/步）归因：先确认 zone 3 的 `bcRegionMap` 归属（Farfield/Wall），
-   再按 BC 类型计时；它决定 8 核 CPU 基线是 ~566 还是 ~270 ms/步。
+9. **CPU 臂边界 BC 固定成本 ~0.97 s/步的归因**（阶梯实测后修正：不是 zone 3 特有，而是一类边界面摊在一半
+   zone 上、与 -O 级别和分区数都无关，见下方阶梯段）：下一步按 BC 类型给 `boundary_calc_face_bc` 分项计时
+   + 每 zone 的 BC 区域面数普查，先判别是 `FarFieldBc` 的 `pow` 还是别的；它决定 8 核 CPU 基线是 ~555 还是
+   ~261 ms/步，也决定「1 卡 ≈ 100 核」还是「≈ 40 核」的口径。
 
 **2026-12-30 LU-SGS 设备扫首版（HEAD `932aa5ced` + 新 kernel，作业 `133276462`/`133277039`）**：
 按上面第 2 条建成——`NsLusgsSweepView`（AccelViews.h）+ `LusgsSweepLevelKernel`（HipFluxBackend.hip，
@@ -198,25 +200,44 @@ Release 下两臂 res.dat 与 -O0 构建**逐字节相同**；LUSGS 320/320、TI
   HIP 臂顶层 ~139 ms/步（update_residuals 40.5、LU-SGS 两扫 54.4、接口等待 18.0、时间步 6.4、
   post 5.6、更新 2.1、边界 1.7），墙钟 2.23 s；CPU 8 核 ~566 ms/步、墙钟 11.47 s ⇒ **~4.1×/步、
   5.1× 墙钟**（100 步复测 `133413563`：墙钟 55.49 vs 10.83 s，~5.1×）。
-- **CPU 臂的真 straggler**（per-rank stage 表，`ONEFLOW_XB_STAGE_PER_RANK=1`）：rank 3 的
-  `boundary_calc_face_bc` **296 ms/步**（其它 7 个 zone 0.4 ms/步，边界面数相近），其余 rank 在
-  `interface_host_mpi` 等 ~300 ms/步。均衡计算 ~265 ms/步 ⇒ 没有 straggler 时 8 核 CPU ≈ 270 ms/步，
-  对 HIP 臂 ~2–2.5×。straggler 的 BC 类型/分区归属**未查**（HIP 臂边界在设备上、1.7 ms/步，不受影响）。
-- **Release 口径阶梯（`133413563`，4 节点 128 核 16 DCU，`of-cpuscale.sh OF_BUILD_TYPE=Release`，
-  HIP 臂开了时间步+更新设备路径）**：g8 见上；g16 墙钟 CPU 33.5 s vs HIP(16 rank/1 卡) 81.49 s；
-  g32/64/128 本页写就时仍在跑——**结果读 `logs/std.out.133413563` 与
-  `evidence/gate/133413563/g<N>/xb/{cpu,hip}-stage.tsv`**（merged = max over ranks），拿到后把表补在这里。
+- **CPU 臂的真 straggler：不是单个 zone，而是一类总量固定的边界面**（per-rank stage 表，`133413563`
+  五档全部核对）。`boundary_calc_face_bc` 的大项出现在**一半的 zone** 上：g8 的 rank 2/3/4/5 =
+  242/284/238/201 ms/步，rank 0/1/6/7 ≈ 0.3 ms/步并在 `interface_host_mpi` 等 283–294 ms/步（rank 3
+  的接口等待 ≈ 0.3，它就是被等的那个）。各档 per-rank 求和恒为 **967–976 ms/步**，与 1 zone/200 步 CPU 臂的
+  965 ms/步（`133286598`，-O0）一致 ⇒ 这是整张网格的固定成本，**与分区数、与 -O 级别都无关**（-O0 与 -O3
+  同值 ⇒ 不是能被编译器优化的算术，疑为 libm/系统级开销：`FarFieldBc` 是唯一调 libm 的 host BC，每面 1–2 次
+  `pow`，**未证实**）。慢 zone 每面 26–37 µs，快 zone ~0.05 µs（每 zone 6.2k–8.2k 边界面）。
+  merged = max over ranks 的表会把不同 rank 的大项并排显示，造成「只有 rank 3 慢」的错觉：**边界/接口等待的
+  归因必须看 per-rank 表**。HIP 臂边界在设备上（1.6 ms/步），不受影响。
+- **Release 口径阶梯（`133413563`，4 节点 128 逻辑核 16 DCU，`build-flags.txt` = `Release` /
+  `CMAKE_CXX_FLAGS_RELEASE=-O3 -DNDEBUG`；每档 100 步、zone=rank、manifest 全过；HIP 臂消费时间步+更新设备路径。
+  HIP 每卡 ≥16 rank，只有 g8 是生产口径）**：
 
-  | 核数 | CPU 墙钟 s/100 步 | CPU 墙钟 ms/步 | CPU 边界 straggler ms/步 | CPU 接口等待 ms/步 | HIP 墙钟 s/100 步 | HIP ms/步 |
-  |---:|---:|---:|---:|---:|---:|---:|
-  | 8 | 55.49 | ~540 | 284 | 294 | 10.83（8 rank/1 卡） | ~85–105 |
-  | 16 | 33.50 | ~315 | 146 | 139 | 81.49（16 rank/1 卡，共卡退化） | ~790 |
-  | 32 / 64 / 128 | 待补 | | | | 待补 | |
+  | 核数 | CPU 墙钟 s/100 步 | CPU ms/步 | CPU 均衡计算 ms/步 | CPU 边界 straggler ms/步 | CPU 接口等待 ms/步 | HIP 墙钟 s/100 步 | HIP ms/步 |
+  |---:|---:|---:|---:|---:|---:|---:|---:|
+  | 8 | 55.49 | 555 | 261 | 284 | 294 | 10.83（8 rank/1 卡） | 108 |
+  | 16 | 33.50 | 335 | 207 | 143 | 139 | 81.49（16 rank/1 卡，共卡退化） | 815 |
+  | 32 | 20.78 | 208 | 104 | 113 | 117 | 730.29（32 rank/1 卡，共卡退化） | 7,303 |
+  | 64 | 13.00 | 130 | 50 | 73 | 80 | 1,025.83（2 卡×32 rank，共卡退化） | 10,258 |
+  | 128 | 7.86 | 79 | 25 | 45 | 51 | 940.73（4 卡×32 rank，共卡退化） | 9,407 |
 
-  墙钟含初始化（CPU ~2 s、HIP ~2 s），按 (墙钟−init)/100 估：g8 CPU ≈ 535 ms/步、HIP ≈ 85 ms/步。
-  **8 核 CPU 对 8 rank/1 卡 ≈ 5–6×（含 straggler）；去掉 straggler ≈ 2.5×。** g16 显示 straggler
-  的边界开销随分区减半（146），而 `update_residuals` 每 rank 只从 140 降到 124（cell 减半、每 cell
-  成本翻倍）——8→16 的次线性来自 host 残差阶段的节点内资源争用，不是 MPI。
+  口径：CPU ms/步 = 墙钟/100（含 ~2 s 初始化）；「均衡计算」= update_residuals + LU-SGS 两扫 + 时间步 + 更新 +
+  zero_dq，去掉边界 BC 大项后的 max over ranks；straggler/等待 = `boundary_calc_face_bc`/`interface_host_mpi`
+  的 max over ranks。g64 的 aero 1e-6 fail 是已知的 64-zone 特异项，residual ~3e-11 fail 是已知的第二偏差，
+  都与计时无关。
+- **CPU 加速比分两段**。墙钟 8→16→32→64→128 = **1.66× / 1.61× / 1.60× / 1.65×**，8→128 合计 7.06×（16 核，
+  44%）。去掉 straggler 的均衡计算 = 261 → 207 → 104 → 50 → 25 ms/步：**16 核以上每次翻倍 2.00× / 2.07× /
+  1.99×，线性**；只有 8→16 是 1.26×——`update_residuals` 每 cell 从 3.7 涨到 6.5 µs（1.74×）、LU-SGS 从 2.75
+  到 3.5 µs，而时间步每 cell 持平（0.33–0.36 µs），16 核以上每 cell 成本不再变化 ⇒ 是节点内活跃 rank 从 8
+  到 16 时的资源争用（带宽/缓存），不是 MPI；g8 的数字占了半个节点的空闲资源。墙钟层次 ~1.6×/翻倍则全是
+  straggler：均衡计算每翻倍减半，最慢 zone 的边界份额只按 1.99× / 1.26× / 1.54× / 1.63× 降
+  （284→143→113→73→45），各档其余 rank 的接口等待恰好等于这份差值。
+- **几核对 1 卡**：g8 HIP（8 rank/1 卡）= 108 ms/步（顶层阶段和 106，per-rank 109–112），落在 CPU 64 核（130）
+  与 128 核（79）之间，内插 **≈ 90–110 逻辑核 ≈ 1 张 DCU**；若 CPU 臂没有边界 straggler，同一曲线给出 ≈ 35–45 核。
+  8 核 CPU 对 8 rank/1 卡 = **5.1×**（墙钟 55.49 vs 10.83 s；阶段和 547 vs 106 = 5.2×），去掉 straggler ≈ 2.4×。
+  阶段级（g8，同作业两臂）：update_residuals 141→39（3.6×）、LU-SGS 两扫 105→57（1.85×）、时间步 14.6→6.0
+  （2.4×）、更新 2.4→2.2、边界 284（straggler）→1.6。≥16 rank/卡的 HIP 档（730–1,026 s/100 步）是共卡争用数据，
+  不能当多卡结论；**Release 口径的「每卡 8 rank」多卡数据尚未测**（`133399190` 是 -O0）。
 
 **第二偏差邻域二分（降级为后续，原设计保留）**：把 TRACE_QSUM 的 owned-cell 校验和推广到 `TRACE_RHS`
 的 `AFTER_INV`/`AFTER_VIS` 点与梯度场，按内部 / 接口邻接 owned / 边界邻接 owned 分别归约，8 步 trace 比两臂
@@ -482,7 +503,8 @@ sha256）→ 作业内 `of-sync-src.sh` 解包 → `build-accel.sh --configure-o
   CPU 8 核 update_residuals 1583→131 ms/步；注意该作业 consume 模式误带了 LUSGS/粘性 selfcheck，
   HIP 臂扫/粘性数字不可用）；`evidence/gate/133411999`（Release + 时间步/更新设备路径消费，
   selfcheck 模式四项全 0；per-rank stage 表；HIP ~139 ms/步 vs CPU ~566）；`evidence/gate/133413563`
-  （Release 口径 CPU 强扩展阶梯 8/16/32/64/128，每档 100 步，`g<N>/xb/`）。
+  （Release 口径 CPU 强扩展阶梯 8/16/32/64/128，每档 100 步：墙钟在 `logs/std.out.133413563`，
+  per-rank 表 `g<N>/xb/{cpu,hip}-stage-<rank>.tsv`，merged 表 `g<N>/xb/*-stage.tsv`，`build-flags.txt`）。
 - **混合路径反例（勿当基线）**：`evidence/gate/128983927-b41sym`，只设 batch allow，`gradient_kernel=0`
 - **SA 全链路**：`128693499-saport`（首版，b13r2n04）、`128694886-saport`（去无用上传后，b13r3n03）
 - 早期粘性：`xb-*` 历史作业（§5 早期记录已随 2026-11-28 文档收口删除，见下方历史快照链接）；H1/H2 与网格阶梯同理

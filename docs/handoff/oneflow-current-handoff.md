@@ -220,17 +220,24 @@ selfcheck **128/128 逐位一致**（`LUSGS_SELFCHECK` 行在 `xb/hip.log`）；
    `-DCMAKE_BUILD_TYPE=Release` 后两臂 res.dat 与 -O0 构建**逐字节相同**，CPU 8 核 host 阶段快
    ~11×（`133410653`/`133411999`）。**此前所有 CPU 基线与 CPU/GPU 比值（8/16/32/64/128 核阶梯、
    8核1卡 5.6×、交叉点 96 核、32核 vs 1卡）全部作废**，只能引用 Release 口径的新数字。
-   Release 口径 8 zone/8 rank、20 步（`133411999`，max-over-ranks）：HIP 臂 **~139 ms/步**
-   （update_residuals 40.5、LU-SGS 两扫 54.4、接口等待 18.0、时间步 6.4、post 5.6、更新 2.1、边界 1.7），
-   墙钟 2.23 s；CPU 8 核 **~566 ms/步**（均衡计算 ~265 + **单 zone 边界阶段 296 ms/步的 straggler**，
-   其余 7 rank 在 `interface_host_mpi` 等待），墙钟 11.47 s ⇒ **~4.1×/步、5.1× 墙钟**；若 CPU 臂
-   没有 straggler 则约 2×。straggler 是 rank 3（zone 3）`boundary_calc_face_bc` 296 ms/步
-   （其它 zone 0.4 ms/步，同 ~6.5k 边界面）——BC 类型/分区归属待查，HIP 臂边界在设备上不受影响。
+   Release 口径 8 zone / 8 rank、100 步（`133413563`，per-rank 表）：HIP 臂（8 rank/1 卡，白名单前的
+   时间步+更新设备路径）**~108 ms/步**（update_residuals 39、LU-SGS 两扫 57、接口等待 ≤16、时间步 6、
+   post 4、边界 1.6、更新 2.2），墙钟 10.83 s；CPU 8 核 **555 ms/步**、墙钟 55.49 s ⇒ **5.1×**（去掉
+   边界 straggler 的均衡计算 261 ms/步 ⇒ ~2.4×）。Release 口径 CPU 强扩展阶梯（同作业，8/128 逻辑核）
+   555 / 335 / 208 / 130 / 79 ms/步，**16 核以上每翻倍 2.0×（线性），8→16 只有 1.26×**（残差与 LU-SGS 的
+   每 cell 成本在节点上活跃 rank 到 16 个时抬高后不再变化）；**1 张 DCU ≈ 90–110 逻辑核**（去掉 straggler
+   ≈ 35–45 核）。
+   完整阶梯表与口径在 Living TODO「2026-12-31 下午重大修正」段。
+   **straggler 已修正**：不是 zone 3 特有。`boundary_calc_face_bc` 的大项在**一半的 zone** 上
+   （g8：rank 2/3/4/5 = 242/284/238/201 ms/步），per-rank 求和恒为 **~0.97 s/步**，与分区数和 -O 级别都
+   无关（1 zone -O0 也是 965 ms/步）⇒ 固定的库/系统级开销，`FarFieldBc` 的 `pow` 是唯一嫌疑、**未证实**。
+   merged = max over ranks 的表曾把它显示成「只有 rank 3 慢」：归因必须看 per-rank 表。HIP 臂边界在设备上
+   （1.6 ms/步），不受影响。
 
-**下一步（B.5，顺序）**：① 用 Release 口径重跑 CPU 强扩展阶梯（`of-cpuscale.sh OF_BUILD_TYPE=Release`）
-并重写 Living TODO 的阶梯表；② 时间步 + 更新两条设备路径走标准阶梯入白名单；③ LU-SGS 扫的 staging
-（每次上/下扫上传 q/dq/rhs ≈31 MB/步、每层一次 launch + 设备级 sync）；④ 粘性阶段的 host 温度梯度
-`ut_grad`（~12 ms/步，可直接复用 device Green-Gauss）；⑤ CPU 臂 zone 3 边界 straggler 的归因。
+**下一步（B.5，顺序）**：① 边界 BC 固定成本归因（集群侧 `of-bcprobe.sh`：按 BC family 分项 + 面数普查 +
+   `LD_PRELOAD` pow 计时）；② LU-SGS 扫的 launch/staging（每 rank 每扫 ~110 次 tiny launch，两扫 57 ms/步是
+   HIP 臂最大项）；③ 粘性阶段 host 开销（`rhs_viscous` ~30 ms/步：host 温度梯度与 v_upload/v_download）；
+   ④ Release 口径「每卡 8 rank」的多卡数据（现有多卡数字都是 -O0）；⑤ 第二偏差邻域二分（原设计保留）。
 
 ## 5. 已知坑与设计约束（只加有长期价值的）
 
@@ -287,8 +294,14 @@ selfcheck **128/128 逐位一致**（`LUSGS_SELFCHECK` 行在 `xb/hip.log`）；
   `-fno-fast-math -ffp-contract=off`，只把优化级别交给构建类型。
 - **门禁的 per-rank stage 表**：默认 `<tag>-stage.tsv` 是最后一个 flush 的 rank 覆写的；
   `ONEFLOW_XB_STAGE_PER_RANK=1` 写 `<tag>-stage-<rank>.tsv` 并合并为 max-over-ranks。
-  CPU 臂 8 zone 的 `interface_host_mpi` 300 ms/步只有 7 个 rank 付、rank 3 为 0——是
-  straggler 等待而非通信慢；看到「MPI 很慢」先看 per-rank 表再下结论。
+  **merged 表的每一列可能来自不同的 rank，不能拿它做归因**：`133413563` 的 8 zone CPU 臂里，
+  merged 表显示「边界 straggler 284（rank 3）+ 接口等待 294（其它 rank）」，看起来只有一个慢 zone；
+  读 per-rank 表才发现 rank 2/3/4/5 各带 201–284 ms/步的边界、只有 rank 0/1/6/7 在等。任何
+  「straggler / MPI 慢」的结论先过一遍 per-rank 表，再看各 rank 求和是否守恒（守恒 = 固定成本）。
+- **OpenAPI `logs` 对大日志只返回文件头**：`hip.log` 里 selfcheck 行在作业内 `grep -c` 是 320，API 读回
+  只有 48。计数、判负、最坏值一律由作业内脚本算好写到 stdout 或 verdict.txt，API 只读小文件。
+- **cross-backend 门禁拒绝已存在的 run root**（`refusing to overwrite`，rc=2）：驱动脚本不要预先
+  `mkdir -p` 运行根目录，只建父目录（`of-wlgate.sh` 首版为此白跑一次构建，`133419411`）。
 - **cross-backend 的 `rel=|d|/max(1,|a|,|b|)`**：残差 ~1e-6 量级时分母是 1，所谓 1e-12
   门禁其实是绝对差 1e-12（≈1e-6 相对）；res.dat 里两臂 step 20 的相对差 ~3e-9 是同一件事。
 - **每步残差/气动力输出毁掉多卡测量**：`nResSave=nForceSave=1` 时 `DumpFile()` 每步
@@ -364,17 +377,17 @@ selfcheck **128/128 逐位一致**（`LUSGS_SELFCHECK` 行在 `xb/hip.log`）；
   与 module purge 无关（purge 前就不可见）；`/public` 是 parastor 挂载。
 - **集群 QOS 硬性限制 cpu:dcu ≤ 8:1**（2026-12-31 实测：8 核+1 DCU 可提交，9 核+1 DCU 即被
   「Requested node configuration is not available」拒绝；无 DCU 作业也被 QOSMinGRES 拒）。
-  **要 32 核必须申请 4 DCU**；测「N 核 vs 1 卡」的绕法：按规则申请 N/8 张卡，HIP 臂用
-  `HIP_VISIBLE_DEVICES=0` 把全部 rank 钉到一张卡、其余闲置（作业 `133385503` 的做法）。
-  实测 32核/1卡 ≈ **1.12×**（同作业 20 步：CPU 32 核 21,329 ms vs HIP 19,094 ms；CPU 臂带
-  ~2.8× 慢速水分，修正后 CPU 反超）；HIP 32 rank 挤 1 卡比 8 rank 慢 2.1×（`gradient_mirror`
-  /`calc_boundary` 随 rank 数爆炸）——**1 卡的合理 rank 数就是 8**。
+  **要 32 核必须申请 4 DCU**；测「N 核 vs 1 卡」不要再把 N 个 rank 钉到一张卡上比墙钟
+  （`133385503` 的做法，且那次是 -O0 口径已作废）：单卡在 Release 口径下从 16 rank/卡起就是纯争用
+  （g16 815 ms/步、g32 7,303 ms/步，per-rank 表里各 rank 在 `interface_host_mpi`/`interface_unpack`
+  互相等），**1 卡的合理 rank 数就是 8**。「几核对 1 卡」用 CPU 阶梯对 8 rank/1 卡的 ms/步做内插。
 - **OpenAPI 的 `--cpus`/`--dcus` 是每节点值**（scnet.py submit 帮助文字与 GAP_NPROC=cpus×nodes）：
   多节点作业要写 `--nodes N --cpus 32 --dcus 4`（总 32N 核 4N 卡）；写成 `--nodes 4 --cpus 128
   --dcus 16` 会被「node configuration not available」拒（每节点 16 卡超 4 上限）。
-  2026-12-31 用此法跑成 4 节点 128 核阶梯（`133387400`）：CPU 8/16/32/64/128 核 =
-  2501/2009/1019/514/269 ms/步（100 步、zone=rank、manifest 全过）；**8核1卡 = 444.5 ms/步，
-  交叉点 ≈ 96 核纯 CPU**；32→128 核近线性（32→64 1.98×、64→128 1.91×）。
+  4 节点 128 逻辑核阶梯的 Release 口径（`133413563`，`of-cpuscale.sh`）：CPU 8/16/32/64/128 核 =
+  555/335/208/130/79 ms/步（100 步、zone=rank、manifest 全过）；8 rank/1 卡 = 108 ms/步 ⇒
+  1 卡 ≈ 90–110 逻辑核；同一作业 HIP 臂在 16–32 rank/卡 时 730–1,026 s/100 步，是共卡争用数据。
+  （`133387400` 的 2501/…/269 是 -O0 口径，只作历史记录。）
 - **`f2-main-solver-cross-backend-residual.sh` 的 `ONEFLOW_XB_RANK_VERIFIER` 是死参数**：脚本只在
   定义处做 `test -r`，从未调用；`verify-rank-utilization.py` 期望按 rank 分文件的 `*-<N>.tsv`，
   而该门禁只写单个 `<tag>-stage.tsv`。「无空转」目前靠结构证据（nTZones=N、N 个 rank 绑定、zone
