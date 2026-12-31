@@ -139,6 +139,17 @@ source and tests. A plan describes intent, not proof that a feature or test exis
   2.9x/6.8x are same-job and solid); and the ParaStor sync swap leaves freshly-moved
   files intermittently ENOENT on some compute nodes (workaround: run directly-executed
   scripts from a fresh extraction, or keep all work in the sync job).
+- **32-core vs 1-DCU measured (2026-12-31, job `133385503`)**: the cluster QOS enforces
+  cpu:dcu <= 8:1 (9 CPUs + 1 DCU is rejected at submission), so the job requested 32
+  CPUs + 4 DCUs and pinned every HIP rank to one device via HIP_VISIBLE_DEVICES=0; the
+  32-zone fixture was generated and verified in-job (MULTIZONE_FIXTURE_PASS). Result
+  over 20 steps on one node: CPU 32 cores 21,329 ms vs HIP 32-ranks-on-one-DCU 19,094
+  ms (~1.12x, both arms on a slow node - correcting the CPU arm's ~2.8x anomaly, the
+  CPU side would win by ~2.5x). The CPU arm scales 8->32 cores at only 2.33x
+  (sublinear), and the HIP arm gets 2.1x SLOWER at 32 ranks on one device
+  (gradient_mirror 38 -> 4,330 ms, calc_boundary 76 -> 4,894 ms). Conclusion: one DCU
+  is matched to 8 cores by design; 32 cores belong to 4 DCUs (Phase D multi-DCU work,
+  not started).
 
 ## R1 status (hexin)
 

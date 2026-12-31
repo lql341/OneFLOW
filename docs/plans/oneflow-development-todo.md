@@ -102,6 +102,22 @@ aero 0、device-path usable（NaN 修复保持）。**结论：第二偏差在 s
 2. CPU 臂 4× 变慢的二分（老快照 A/B + 节点对照）——影响所有 CPU 基线数字。
 3. SA 扫守卫修复 + `calc_time_step` 评估照旧排队。
 
+**2026-12-31 32核 vs 1卡实测（`133385503`，b14r1n13，HEAD `103226075`，20 步两臂同作业）**：
+回答"32 核对 1 卡是多少"。**集群 QOS 硬性限制 cpu:dcu ≤ 8:1**（8 核+1 卡可提交、9 核即拒——
+这就是「1 DCU 槽 = 8 核」的底层规则），因此按规则申请 32 核+4 卡、HIP 臂用
+`HIP_VISIBLE_DEVICES=0` 把全部 rank 钉到其中 1 张卡，其余 3 张闲置。32-zone fixture 按
+runbook §1b 现做并过校验（`MULTIZONE_FIXTURE_PASS`，32 zone/73,434 接口面）。
+- **32核 vs 1卡 ≈ 1.12×**（CPU 32 核 21,329 ms vs HIP 32 rank/单卡 19,094 ms，20 步阶段合计）。
+  **两臂都在慢速节点上**：32 核 CPU 臂 ~1,066 ms/步仍带 ~2.8× 异常水分，修正后干净 CPU 约
+  380 ms/步 vs HIP 955 ms/步 ⇒ **干净值约 0.4×（CPU 反超 ~2.5 倍）**。
+- **CPU 8→32 核扩展 2.33×**（次线性：8 核 2,486 → 32 核 1,066 ms/步，同作业同节点）。
+- **HIP 32 rank 挤 1 卡反而慢 2.1×**（451 → 955 ms/步）：`gradient_mirror` 38→4,330 ms、
+  `calc_boundary` 76→4,894 ms 爆炸——**设备共享争用是 1 卡扩展的硬瓶颈**，8 rank/卡是甜点，
+  与集群 8:1 槽位设计自洽。
+- 8核/1卡同作业对照：CPU 2,486 vs HIP 451 ms/步 ≈ 5.5×（同样带 CPU 臂水分；干净估计 ~2×）。
+**结论：32 核对 1 卡无优势（修正后 CPU 反超）；32 核的公平对手是 4 卡（D 线多卡，未做）。**
+同作业 residual fail 4.2e-12（已知 8/32 zone 第二偏差，与测量无关）、aero 0、device-path yes。
+
 **第二偏差邻域二分（降级为后续，原设计保留）**：把 TRACE_QSUM 的 owned-cell 校验和推广到 `TRACE_RHS`
 的 `AFTER_INV`/`AFTER_VIS` 点与梯度场，按内部 / 接口邻接 owned / 边界邻接 owned 分别归约，8 步 trace 比两臂
 step 1。坑：`of-nantrace.slurm` 的 trace-lines.txt grep 白名单不含新标记，新行要从 `xb/cpu.log`/`xb/hip.log`

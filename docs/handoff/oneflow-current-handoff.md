@@ -326,6 +326,13 @@ selfcheck **128/128 逐位一致**（`LUSGS_SELFCHECK` 行在 `xb/hip.log`）；
   ① 需要直接执行的脚本从**新鲜解包目录**跑（`EV=...; tar -xzf 快照 -C $EV; bash $EV/OneFLOW/...`，
   作业 `133319666` 的做法）；② 或把全部工作留在 sync 同一作业内（既有 gate 脚本模式）。
   与 module purge 无关（purge 前就不可见）；`/public` 是 parastor 挂载。
+- **集群 QOS 硬性限制 cpu:dcu ≤ 8:1**（2026-12-31 实测：8 核+1 DCU 可提交，9 核+1 DCU 即被
+  「Requested node configuration is not available」拒绝；无 DCU 作业也被 QOSMinGRES 拒）。
+  **要 32 核必须申请 4 DCU**；测「N 核 vs 1 卡」的绕法：按规则申请 N/8 张卡，HIP 臂用
+  `HIP_VISIBLE_DEVICES=0` 把全部 rank 钉到一张卡、其余闲置（作业 `133385503` 的做法）。
+  实测 32核/1卡 ≈ **1.12×**（同作业 20 步：CPU 32 核 21,329 ms vs HIP 19,094 ms；CPU 臂带
+  ~2.8× 慢速水分，修正后 CPU 反超）；HIP 32 rank 挤 1 卡比 8 rank 慢 2.1×（`gradient_mirror`
+  /`calc_boundary` 随 rank 数爆炸）——**1 卡的合理 rank 数就是 8**。
 - **`wait --wait-timeout` 上限 600 s**：超过会以 "must be between 1 and 600" 被拒并平静返回 0，
   看起来像作业结束；长作业用多轮 `wait` 循环并读 `state` 字段判终态。
 - **`jobs` 列表有滞后**：终态作业可能仍显示 active（`COMPLETED`/`NonZeroExitCode`）、刚提交的可能
