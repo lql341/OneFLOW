@@ -459,8 +459,10 @@ void UTimeStep::CalcTimeStep()
         return;
     }
 
-    // B.5: the viscous LU-SGS flagship spectrum + local time step.  Explicit
-    // opt-in only (not whitelisted until the selfcheck and gates pass).
+    // B.5: the viscous LU-SGS flagship spectrum + local time step.  A
+    // production-policy entry (on with backend=HIP since 2026-12-31; an
+    // explicit ONEFLOW_ENABLE_UNS_HIP_TIME_STEP_LUSGS=0 restores the host
+    // face loops).  Unsupported configurations fall back to the host.
     bool useHipFlagshipSpectrum = HipFlagshipSpectrumRequested();
     if ( useHipFlagshipSpectrum && ! HipFlagshipSpectrumSupported() )
     {

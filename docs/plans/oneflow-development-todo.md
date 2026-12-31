@@ -55,8 +55,8 @@ aero 0、device-path usable（NaN 修复保持）。**结论：第二偏差在 s
    根本不解（tasks.tsv 无 SOL_TURB），点亮它也不会影响任何生产路径。等有算例在 LU-SGS 链上解 SA 再做。
 4. ~~`calc_time_step` 设备化~~（已完成：`ONEFLOW_ENABLE_UNS_HIP_TIME_STEP_LUSGS`，480/480 逐位）。
 5. **流场更新设备化**（已完成：`ONEFLOW_ENABLE_UNS_HIP_UPDATE_LUSGS`，160/160 逐位）。
-6. ** Release 口径收口**（本页下方「重大修正」）：时间步 + 更新两条设备路径走标准阶梯（1 zone 200 步
-   full-dev → CPU 五算例 → HIP contract）后入白名单；所有对外数字改用 Release 口径。
+6. ~~Release 口径收口：时间步 + 更新两条设备路径走标准阶梯后入白名单~~（已完成，`133420348`，见下方
+   「2026-12-31 白名单阶梯」；Release 口径阶梯表已填）。
 7. **LU-SGS 扫的 launch/staging**：每 rank 每扫 ~110 层 = 110 次 tiny launch（中位 200–390 cell/层），
    8 rank 共卡后两扫 54 ms/步是 HIP 臂最大项；候选：持久 kernel + 设备内全局 barrier（grid 必须按
    occupancy 定尺寸，否则死锁）或 HIP graph 一次 launch 回放整条层链（拓扑固定、参数持久）。
@@ -108,11 +108,8 @@ aero 0、device-path usable（NaN 修复保持）。**结论：第二偏差在 s
   `dcu-preflight.sh` "No such file"。**workaround**：需要直接执行的脚本从新鲜解包目录跑
   （`133319666` 的做法），或把全部工作放在 sync 同一作业内（既有 gate 脚本模式）。
 
-**下一步（更新）**：
-1. paired 性能（1 zone + 8 zone 两口径、白名单默认路径）+ LU-SGS staging/launch 优化
-   （持久缓冲、方向交替免重传 level 数组）。
-2. CPU 臂 4× 变慢的二分（老快照 A/B + 节点对照）——影响所有 CPU 基线数字。
-3. SA 扫守卫修复 + `calc_time_step` 评估照旧排队。
+（这里原有的三条「下一步」已被页首「下一步（2026-12-31 下午改写）」取代：CPU 臂慢因已定位为 -O0 构建，
+`calc_time_step` 已设备化并过白名单，SA 扫守卫修复已降级。）
 
 **2026-12-31 多卡 + 时间步设备化（commit `42bb0d077`，作业 `133399190`/`133403113`/`133404071`）**：
 
@@ -134,7 +131,7 @@ nscom.gama 刻意不转录、走 host 回退）。selfcheck **480/480 逐位一�
 全 0）；consume 门禁与改前 20 步**逐位一致**（residual 4.485883e-12 同值）；`calc_time_step`
 **151.0 → 7.8 ms/步（~19×）**，HIP 臂顶层 ~444 → **~318 ms/步**；8c/1d 比值 5.6× → **~7.8×**。
 坑：**纯输出 DeviceBuffer 也要在 launch 前 Resize**——首版漏了导致 kernel VMFault（`133401947`）。
-待入白名单（走标准阶梯后）。
+**已于 2026-12-31 入白名单**（`133420348`，见下）。
 
 **流场更新设备化（`133409377`，显式 `ONEFLOW_ENABLE_UNS_HIP_UPDATE_LUSGS`，`UPDATE_FLOWFIELD_LUSGS`
 专用）**：`FlowFieldUpdateKernel` 按 host 运算顺序逐项转录 `NsUpdate::CalcFlowField`
@@ -143,7 +140,8 @@ nscom.gama 刻意不转录、走 host 回退）。selfcheck **480/480 逐位一�
 selfcheck **160/160 逐位一致**（20 步 × 8 rank，`differing=0、worst_rel=0`）；consume 的
 res.dat 与改前（`133404071`）**逐字节相同**；`lusgs_update_flowfield` **42.0 → 1.55 ms/步（27×）**
 （upload 1.0 / kernel 0.05 / download 0.35）。守卫：5 方程、`nBEqu==nEqu`（`PrimToQ` 的额外方程
-分支无转录）、`nTModel==1`、`chemModel==0`、单网格层；trace 开启时走 host。待入白名单。
+分支无转录）、`nTModel==1`、`chemModel==0`、单网格层；trace 开启时走 host。
+**已于 2026-12-31 入白名单**（`133420348`，见下）。
 
 **2026-12-31 32核 vs 1卡实测（`133385503`，b14r1n13，HEAD `103226075`，20 步两臂同作业）**：
 回答"32 核对 1 卡是多少"。**集群 QOS 硬性限制 cpu:dcu ≤ 8:1**（8 核+1 卡可提交、9 核即拒——
@@ -239,6 +237,30 @@ Release 下两臂 res.dat 与 -O0 构建**逐字节相同**；LUSGS 320/320、TI
   （2.4×）、更新 2.4→2.2、边界 284（straggler）→1.6。≥16 rank/卡的 HIP 档（730–1,026 s/100 步）是共卡争用数据，
   不能当多卡结论；**Release 口径的「每卡 8 rank」多卡数据尚未测**（`133399190` 是 -O0）。
 
+**2026-12-31 白名单阶梯（`133420348`，b13r2n04，集群侧 `of-wlgate.sh`，HEAD `af57aee60` + 白名单改动，
+stash 树 `af162cada`，binary `bd6ae4a3`，`build-flags.txt`：Release / `-O3 -DNDEBUG`）**：时间步谱
+（`ONEFLOW_ENABLE_UNS_HIP_TIME_STEP_LUSGS`）与 LU-SGS 流场更新（`ONEFLOW_ENABLE_UNS_HIP_UPDATE_LUSGS`）
+入 `HipProductionPolicy.h`——两道门禁的 HIP 臂**不带任何 `ONEFLOW_ENABLE_UNS_HIP_*` 显式开关**，仅凭白名单启用。
+四段全过，任一段失败即停：
+- **8 zone selfcheck（20 步）**：UPDATE 160/160、LUSGS 320/320、TIMESTEP 480/480，全部 `differing=0、
+  worst_rel=0`；粘性 `SELFCHECK result=PASS` 160 / FAIL 0；阶段表 `lusgs_update_kernel`、`v_kernel` 与
+  时间步设备行非零，`HIP_HOOK_DECLINED` 0 行；residual 4.485883e-12（与 `133411999` 同值）、aero 0。
+- **1 zone / 200 步 full-dev**：residual **2.202286e-20 pass**（最坏在第 167 行第 6 列，与 12-30 白名单门禁
+  `133286598` 逐位同值 ⇒ 新入两条路径不改变结果）、aero 0、device-path 三判据 yes、0 hook decline。
+  墙钟 CPU 772.71 s vs HIP 183.78 s（**4.2×**，1 核 / 1 卡）；阶段级 ms/步：残差 1681→459（3.7×）、
+  LU-SGS 两扫 1019→426（2.4×）、时间步 90→8.1（11×）、更新 22→6.4（3.5×）、边界 1018→27（37×）。
+  CPU 臂边界 1018 ms/步 再次坐实「固定成本与 -O 无关」。注意：`cross-backend.tsv` 的 `flow` 行是
+  `binary_byte_diff`，从 `133286598` 起一直如此且不参与判负——这是已知的设计差异（HIP 在 restart dump 时把
+  历史层重建成当前场，CPU 保留上一步历史；续算用的 level1 两臂机器精度一致），见
+  [device-residency 设计页「flow.dat level2 差异定论」](../architecture/oneflow-3d-device-residency-design.md)。
+- **CPU 五算例**：normal **5/5** + strict **5/5**（同一 Release 构建，约 3 min）。
+- **HIP contract**（快照新鲜解包目录）：preflight/config/build/test 全 0，`DCU_PREFLIGHT_PASS expected_arch=gfx906`，
+  15 tests PASSED。
+首个作业 `133419411` 因脚本预建 run root 被门禁拒绝（build 正常），不是数值失败。至此 **1 核 / 1 卡 = 4.2×**、
+**8 核 / 1 卡 = 5.1×**（均 Release 口径、含 CPU 臂边界固定成本）；节点拓扑实测（b13r2n04）：Hygon C86 7185，
+32 核 / 节点、无 SMT、1 socket、4 NUMA 节点——阶梯里的「核」就是物理核，8→16 的每 cell 成本抬高的具体
+资源（带宽/缓存/NUMA 绑定）未归因。
+
 **第二偏差邻域二分（降级为后续，原设计保留）**：把 TRACE_QSUM 的 owned-cell 校验和推广到 `TRACE_RHS`
 的 `AFTER_INV`/`AFTER_VIS` 点与梯度场，按内部 / 接口邻接 owned / 边界邻接 owned 分别归约，8 步 trace 比两臂
 step 1。坑：`of-nantrace.slurm` 的 trace-lines.txt grep 白名单不含新标记，新行要从 `xb/cpu.log`/`xb/hip.log`
@@ -290,8 +312,10 @@ sha256）→ 作业内 `of-sync-src.sh` 解包 → `build-accel.sh --configure-o
 **已修复**（F2：粘性多区算例保留完整 host 接口交换），residual 从 `-nan` 降到 **1.406e-12**，距 1e-12 门禁
 还差 1.4 倍。第二偏差已判别（`133159661`）：step 1 更新后两臂 q 已不同，差异从无粘残差链进场（见 L4）。
 2026-12-29 起主线按用户决定切到 **B.5 性能（LU-SGS+粘性设备化）**，第二偏差邻域二分降级为后续
-（状态块有完整设计）。2026-12-30：**NS LU-SGS 设备扫已建成且与 host 逐位一致（~3.9× 保守下限）**，
-粘性 device 路径已逐位验证（~5.9×）——两项待标准门禁阶梯后入白名单；**未 pass 前不报 8:1。**
+（状态块有完整设计）。2026-12-30：NS LU-SGS 设备扫与粘性 device 路径过标准门禁阶梯并入白名单；2026-12-31：时间步谱与
+LU-SGS 流场更新同样过阶梯入白名单（`133420348`），`HipProductionPolicy.h` 现在随 backend=HIP 默认启用
+全部四条 B.5 设备路径。8 zone 仍不过 residual 1e-12 门禁（200 步 1.406e-12、100 步 ~3e-11），是已知的
+第二偏差，**不得声称 8 zone 通过**。
 
 ## 历史基线（2026-11-22 轮次，只作对照）
 
@@ -458,11 +482,12 @@ sha256）→ 作业内 `of-sync-src.sh` 解包 → `build-accel.sh --configure-o
     cell solve；先显式 `ONEFLOW_ENABLE_UNS_HIP_LUSGS`、in-place 扫 selfcheck，再过 1 zone/8 zone 门禁。
   - **实现状态（2026-12-30）**：上述设计**已落地**——kernel 与 host 扫 8 zone 旗舰**逐位一致**
     （`133276462` selfcheck 128/128），consume 模式门禁逐位不变且扫 **~3.9×**（`133277039`）。
-    剩余：标准门禁阶梯 → 入白名单 → staging/launch 优化（持久缓冲、方向交替免重传 level 数组）。
+    标准门禁阶梯已过并已入白名单（`133286598`/`133309028`/`133319666`，2026-12-30）；剩余是 staging/launch
+    优化（持久缓冲、persistent kernel 或 HIP graph，见页首第 7 项）。
   - **粘性（与 LU-SGS 同一主线，2026-12-29 探针两轮）**：`UNsVisFlux::CalcVisFluxHip` 已存在但不在
     生产白名单。selfcheck 轮（`133175342`）证明 kernel 与 host **逐位一致**（64/64 摘要
     differing_faces=0、worst_rel=0）；consume 轮（`133177700`）device 结果被消费后门禁三判据**逐位不变**，
-    `rhs_viscous` **~5.9×**。待 200 步 1 zone 门禁后入白名单。
+    `rhs_viscous` **~5.9×**。已于 2026-12-30 过 200 步 1 zone 门禁后入白名单。
   - 8 zone host LU-SGS 实测：**782/791 ms/步**（两臂相同，零设备代码）；`calc_time_step` host
     ~151 ms/步、`lusgs_update_flowfield` ~100 ms/步——LU-SGS 之后这两个是下一个性能项。
 - [ ] **B.5.2 同步开销**：`gradient_download 206ms / v_download 116ms / v_upload 88ms / gradient_mirror 37ms`（20步累计）是为 oracle 对齐付出的回传代价，SA 常驻化后可减少。
@@ -505,6 +530,9 @@ sha256）→ 作业内 `of-sync-src.sh` 解包 → `build-accel.sh --configure-o
   selfcheck 模式四项全 0；per-rank stage 表；HIP ~139 ms/步 vs CPU ~566）；`evidence/gate/133413563`
   （Release 口径 CPU 强扩展阶梯 8/16/32/64/128，每档 100 步：墙钟在 `logs/std.out.133413563`，
   per-rank 表 `g<N>/xb/{cpu,hip}-stage-<rank>.tsv`，merged 表 `g<N>/xb/*-stage.tsv`，`build-flags.txt`）。
+- **B.5 白名单阶梯第二轮（2026-12-31 晚，stash 树 `af162cada`）**：`evidence/gate/133420348`
+  （`xb-selfcheck/`、`xb-gate/`、`cpureg.log`、`contract-result.txt`、`build-flags.txt`、节点拓扑在
+  `logs/std.out.133420348`）；`evidence/gate/133419411` 是 run root 冲突的失败作业（只有构建证据）。
 - **混合路径反例（勿当基线）**：`evidence/gate/128983927-b41sym`，只设 batch allow，`gradient_kernel=0`
 - **SA 全链路**：`128693499-saport`（首版，b13r2n04）、`128694886-saport`（去无用上传后，b13r3n03）
 - 早期粘性：`xb-*` 历史作业（§5 早期记录已随 2026-11-28 文档收口删除，见下方历史快照链接）；H1/H2 与网格阶梯同理
@@ -524,9 +552,15 @@ consume 两次 8 zone 门禁；`OF_BUILD_TYPE=Release` **必设**、`OF_SNAPSHOT
 `OF_HIP_ENVS_BOTH`/`OF_HIP_ENVS_CHECK`（HIP 臂全程/仅 selfcheck 模式的 `KEY=VALUE;...`）、
 `OF_STAGE_PER_RANK=1`；产出 `build-flags.txt`、`xb-<mode>/`、per-rank stage 表）；
 `of-cpuscale.sh`（4 节点阶梯，`OF_BUILD_TYPE=Release` 默认、`OF_HIP_ENVS_BOTH`、`OF_STAGE_PER_RANK=1`，
-汇总已含 `interface_host_mpi`/post 并打印两臂墙钟）。提交模板：
-`--nodes N --cpus 32 --dcus 4 --memory 64G --walltime 01:30:00`（每节点值；8 核 1 卡用
-`--nodes 1 --cpus 8 --dcus 1 --memory 27G`），`--command $'#!/bin/bash\nOF_SNAPSHOT=<tgz> ... bash <scripts>/of-updprobe.sh'`。
+汇总已含 `interface_host_mpi`/post 并打印两臂墙钟）；**晚间接手后新增**：`of-wlgate.sh`（白名单四段阶梯：
+`OF_STAGES="selfcheck gate cpureg contract"`，默认 Release、HIP 臂不传显式 enable 开关，证据在
+`evidence/gate/<jobid>/` + `evidence/cpu-regression/<jobid>/`，每段 verdict 进 `verdict.txt`，首段失败即停）、
+`of-bcprobe.sh`（边界 BC 归因探针，已上传、首次运行前未验证：按 BC family 分项 + 面数普查 + `LD_PRELOAD` pow
+计时 + pow 微基准，证据在 `evidence/probe/<jobid>/`）。这些脚本都先打印节点拓扑并核对 `build-flags.txt`。
+提交模板：`--nodes N --cpus 32 --dcus 4 --memory 64G --walltime 01:30:00`（每节点值；8 核 1 卡用
+`--nodes 1 --cpus 8 --dcus 1 --memory 27G`，白名单阶梯用 `--walltime 02:00:00`），
+`--command "bash <scripts>/of-wlgate.sh" --stdout <ws>/logs/std.out.%j --stderr <ws>/logs/std.err.%j`
+（快照名用脚本默认 `OF_SNAPSHOT`，或 `--command $'#!/bin/bash\nOF_SNAPSHOT=<tgz> ...'`）。
 
 ```bash
 SKILL=~/.agents/skills/scnet-hpc/scripts/scnet.py

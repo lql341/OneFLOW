@@ -410,9 +410,11 @@ public:
     void CalcLusgsSweep( const NsLusgsSweepView & view );
 
     // B.5: per-cell local time-step spectra for the viscous LU-SGS flagship
-    // task path.  Direct entry like CalcLusgsSweep, behind the explicit
-    // ONEFLOW_ENABLE_UNS_HIP_TIME_STEP_LUSGS opt-in (not whitelisted until
-    // the selfcheck and gate ladder pass).  The kernel accumulates the
+    // task path.  Direct entry like CalcLusgsSweep; the request comes through
+    // the ONEFLOW_ENABLE_UNS_HIP_TIME_STEP_LUSGS production-policy entry
+    // (opt-in until 2026-12-31, then whitelisted with backend=HIP; an explicit
+    // =0 restores the host face loops).  Unsupported configurations fall back
+    // to the host silently.  The kernel accumulates the
     // per-face inviscid and viscous spectral radii in the host's serial
     // face order and forms the local time step; the min/cap pass stays on
     // the host.  ONEFLOW_TIME_STEP_SELFCHECK reruns the host walk on the
@@ -421,9 +423,10 @@ public:
 
     // B.5: LU-SGS flow-field update (UPDATE_FLOWFIELD_LUSGS), a per-cell
     // transcription of NsUpdate::CalcFlowField (PrimToQ, += dq, QToPrim).
-    // Direct entry like CalcLusgsSweep, behind the explicit
-    // ONEFLOW_ENABLE_UNS_HIP_UPDATE_LUSGS opt-in (not whitelisted until the
-    // selfcheck and gate ladder pass).  Stages q/dq/gamma from the host
+    // Direct entry like CalcLusgsSweep, behind the
+    // ONEFLOW_ENABLE_UNS_HIP_UPDATE_LUSGS production-policy entry (opt-in
+    // until 2026-12-31, then whitelisted with backend=HIP; an explicit =0
+    // restores the host walk).  Stages q/dq/gamma from the host
     // planes, rewrites the owned q planes and downloads them.  Returns false
     // without downloading when any cell trips the host's non-physical guard
     // (density <= 0 or pressure <= 0): the host state is then untouched and

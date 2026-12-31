@@ -23,6 +23,8 @@
    第二偏差邻域二分降级为后续（状态块有原设计）；1 zone / 1 rank 已通过 200 步门禁。
    2026-12-30：LU-SGS 设备扫与粘性 device 路径**已过全门禁阶梯并入生产白名单**（1 zone 200 步
    residual 2.2e-20 / CPU 五算例 5/5+5/5 / HIP contract 全过；扫 ~2.9–3.9×、粘性 ~5.9–6.8×）。
+   **2026-12-31 晚：时间步谱与 LU-SGS 流场更新也过四段阶梯入白名单（`133420348`）**，所有时间数字一律
+   用 Release 构建口径（先看证据里的 `build-flags.txt`）。
    **主线优先级只以 Living TODO 当前切片 为准**；本文只记“怎么跑”和“已经踩过的坑”，
    两边不一致时改本文，不要改 todo 的台账。
 3. 要动集群先读 §1（固定路径）与 runbook：**OpenAPI 仍是结构化提交的默认后端**（2026-12-28
@@ -102,6 +104,8 @@ $HOME/oneflow/scripts/paired-ab.slurm                 # 同二进制 paired A/B
 $HOME/oneflow/scripts/cpu-regression.slurm            # CPU 五算例 normal/strict
 $HOME/oneflow/scripts/of-nantrace.slurm               # L4 诊断：sync→build→8 步两臂 trace→trace-lines.txt
 $HOME/oneflow/scripts/of-nanfix-gate.slurm             # L4 修复门禁：同流程不开 trace，OF_STEPS 默认 200，exit 跟 residual verdict
+$HOME/oneflow/scripts/of-wlgate.sh                     # 白名单四段阶梯：selfcheck → 1 zone 200 步 → CPU 五算例 → HIP contract（Release，8 核 1 卡，2 h）
+$HOME/oneflow/scripts/of-bcprobe.sh                    # 边界 BC 归因探针（已上传、首次运行前未验证）：BC family 分项、面数普查、LD_PRELOAD pow 计时
 $HOME/oneflow/scripts/cleanup.sh                      # 日志/快照/attic 轮转
 
 # 提交（唯一方式，OpenAPI）
@@ -234,10 +238,20 @@ selfcheck **128/128 逐位一致**（`LUSGS_SELFCHECK` 行在 `xb/hip.log`）；
    merged = max over ranks 的表曾把它显示成「只有 rank 3 慢」：归因必须看 per-rank 表。HIP 臂边界在设备上
    （1.6 ms/步），不受影响。
 
-**下一步（B.5，顺序）**：① 边界 BC 固定成本归因（集群侧 `of-bcprobe.sh`：按 BC family 分项 + 面数普查 +
+**2026-12-31 晚，白名单阶梯（`133420348`，`of-wlgate.sh`，stash 树 `af162cada`，binary `bd6ae4a3`，Release）**：
+时间步谱 + LU-SGS 流场更新入 `HipProductionPolicy.h`（backend=HIP 默认启用，显式 `=0` 关闭）。两道门禁的
+HIP 臂不带显式 enable 开关。四段全过：8 zone selfcheck（20 步）UPDATE 160/160、LUSGS 320/320、
+TIMESTEP 480/480、粘性 160 PASS/0 FAIL，全部 `differing=0、worst_rel=0`；1 zone 200 步 residual
+**2.202286e-20 pass**（与 12-30 同值）、aero 0、三判据 yes、0 hook decline，墙钟 772.71 vs 183.78 s
+（**4.2×**，1 核 / 1 卡）；CPU 五算例 normal 5/5 + strict 5/5；HIP contract 全 0（15 tests）。
+失败作业 `133419411` 只败在 run root 预建（见 §5）。`cross-backend.tsv` 的 `flow` 行自 `133286598` 起就是
+`binary_byte_diff`：已知设计差异（HIP 的 restart dump 重建历史层，level1 两臂机器精度一致），不参与判负。
+
+**下一步（B.5，顺序）**：① 边界 BC 固定成本归因（集群侧 `of-bcprobe.sh` 已上传待跑：按 BC family 分项 + 面数普查 +
    `LD_PRELOAD` pow 计时）；② LU-SGS 扫的 launch/staging（每 rank 每扫 ~110 次 tiny launch，两扫 57 ms/步是
-   HIP 臂最大项）；③ 粘性阶段 host 开销（`rhs_viscous` ~30 ms/步：host 温度梯度与 v_upload/v_download）；
-   ④ Release 口径「每卡 8 rank」的多卡数据（现有多卡数字都是 -O0）；⑤ 第二偏差邻域二分（原设计保留）。
+   HIP 臂最大项；1 zone 下两扫 426 ms/步 只比 CPU 快 2.4×）；③ 粘性阶段 host 开销（`rhs_viscous` ~30 ms/步：
+   host 温度梯度与 v_upload/v_download）；④ Release 口径「每卡 8 rank」的多卡数据（现有多卡数字都是 -O0）；
+   ⑤ 第二偏差邻域二分（原设计保留）。**不得声称 8 zone 通过**（residual 仍是已知第二偏差）。
 
 ## 5. 已知坑与设计约束（只加有长期价值的）
 

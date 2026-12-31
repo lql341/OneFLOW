@@ -132,7 +132,15 @@ inline bool HipProductionFeatureEnabled( const char * legacyName )
         // 200-step full-dev gate; the per-hook guards still decline any
         // configuration outside the transcribed scope.
         || std::strcmp( legacyName, "ONEFLOW_ENABLE_UNS_HIP_VISFLUX" ) == 0
-        || std::strcmp( legacyName, "ONEFLOW_ENABLE_UNS_HIP_LUSGS" ) == 0;
+        || std::strcmp( legacyName, "ONEFLOW_ENABLE_UNS_HIP_LUSGS" ) == 0
+        // Local time-step spectra and flow-field update of the LU-SGS task
+        // chain: added 2026-12-31 after the 8-zone in-place selfchecks (480 and
+        // 160 summaries, differing=0 and worst_rel=0 on every step and rank)
+        // and the 1-zone 200-step full-dev gate with both consumed.  A request
+        // outside the transcribed scope falls back to the host walk silently,
+        // exactly as before the whitelist.
+        || std::strcmp( legacyName, "ONEFLOW_ENABLE_UNS_HIP_TIME_STEP_LUSGS" ) == 0
+        || std::strcmp( legacyName, "ONEFLOW_ENABLE_UNS_HIP_UPDATE_LUSGS" ) == 0;
 }
 
 // Device-packed gradient interface exchange.  The send side packs the

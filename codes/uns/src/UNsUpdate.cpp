@@ -525,9 +525,9 @@ bool UseDeviceAuthoritativeHipState()
 }
 
 // B.5: LU-SGS flow-field update on the device (UPDATE_FLOWFIELD_LUSGS).
-// Explicit opt-in: the feature is NOT in the HipProductionPolicy whitelist
-// until the selfcheck and the gate ladder pass, so unset still means the
-// unchanged host walk.
+// The request goes through the production policy: on with backend=HIP since
+// 2026-12-31 (1-zone 200-step gate, CPU five-case and HIP contract), an
+// explicit ONEFLOW_ENABLE_UNS_HIP_UPDATE_LUSGS=0 restores the host walk.
 bool HipFlowFieldUpdateRequested()
 {
     return HipProductionFeatureEnabled( "ONEFLOW_ENABLE_UNS_HIP_UPDATE_LUSGS" );

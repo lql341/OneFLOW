@@ -36,8 +36,9 @@ public:
     // UpdateFlowFieldValue).  Shared by the host fallback and the device
     // update selfcheck, which reruns it on the same inputs.
     void HostFlowFieldUpdateLoop();
-    // B.5: LU-SGS flow-field update on the device (explicit opt-in
-    // ONEFLOW_ENABLE_UNS_HIP_UPDATE_LUSGS).  Returns false when the request
+    // B.5: LU-SGS flow-field update on the device (ONEFLOW_ENABLE_UNS_HIP_UPDATE_LUSGS,
+    // a production-policy entry: on with backend=HIP, an explicit =0 restores
+    // the host walk).  Returns false when the request
     // is unsupported or a cell tripped the non-physical guard; the caller
     // then runs the host fallback.  In selfcheck mode the host rerun's result
     // stays the consumed one.

@@ -136,12 +136,30 @@ source and tests. A plan describes intent, not proof that a feature or test exis
   tables. HIP rungs with >=16 ranks per card (730-1,026 s per 100 steps) are
   contention data, not multi-card results; Release-basis 8-ranks-per-card
   multi-card numbers are still unmeasured.
-- **Next action (performance mainline, in order)**: (0) finish the standard
-  ladder for the time-step and flow-field update device paths (job
-  `133420348`: 8-zone selfcheck and 1-zone 200-step gate passed with both
-  consumed through the whitelist entry; CPU five-case and HIP contract still
-  running when this was written) and keep the whitelist entry only if all
-  four legs pass; (1) attribute the
+- **Whitelist ladder for the LU-SGS time-step and flow-field update device
+  paths complete (2026-12-31 evening, job `133420348`, script `of-wlgate.sh`,
+  Release build, HIP arm without any explicit enable switch)**: all four
+  legs pass, and both names are now in the `HipProductionPolicy.h` production
+  list (backend=HIP enables them, explicit =0 restores the host walk). The
+  8-zone in-place selfchecks are bitwise identical (UPDATE 160/160, LU-SGS
+  320/320, time step 480/480, viscous 160 PASS / 0 FAIL, all
+  `differing=0 worst_rel=0`, no hook declines); the 1-zone 200-step full-dev
+  gate passes with residual 2.202286e-20 (bit-for-bit the 2026-12-30
+  whitelist value, so the two new stages do not change the result), aero 0,
+  device path usable, wall 772.71 s CPU vs 183.78 s HIP = **4.2x for one core
+  vs one DCU** (stage level: residual 1681 -> 459 ms/step, LU-SGS sweeps
+  1019 -> 426, time step 90 -> 8.1, update 22 -> 6.4, boundary 1018 -> 27);
+  the CPU five-case suite passes normal 5/5 and strict 5/5; the HIP contract
+  test passes (preflight/config/build/test all 0, 15 tests). Known
+  non-criterion: the binary restart (`flow` row) has been
+  `binary_byte_diff` between the arms since the first whitelist gate
+  (`133286598`) - the HIP device-authoritative restart dump rebuilds the
+  history levels while the CPU keeps them (level1, the restart point,
+  agrees to machine precision; see the residency design page). Node
+  topology measured on
+  b13r2n04: Hygon C86 7185, 32 cores per node, no SMT, one socket, four NUMA
+  nodes - the ladder's "cores" are physical cores.
+- **Next action (performance mainline, in order)**: (1) attribute the
   boundary BC cost by BC family (per-family stage split + face census +
   `LD_PRELOAD` pow timing, cluster script `of-bcprobe.sh`) - it decides
   whether an 8-core CPU is 555 or 261 ms/step and whether one DCU is ~100 or
