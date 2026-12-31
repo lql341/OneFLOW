@@ -233,6 +233,8 @@ Release 下两臂 res.dat 与 -O0 构建**逐字节相同**；LUSGS 320/320、TI
 - **几核对 1 卡**：g8 HIP（8 rank/1 卡）= 108 ms/步（顶层阶段和 106，per-rank 109–112），落在 CPU 64 核（130）
   与 128 核（79）之间，内插 **≈ 90–110 核 ≈ 1 张 DCU**；若 CPU 臂没有边界 straggler，同一曲线给出 ≈ 35–45 核。
   8 核 CPU 对 8 rank/1 卡 = **5.1×**（墙钟 55.49 vs 10.83 s；阶段和 547 vs 106 = 5.2×），去掉 straggler ≈ 2.4×。
+  粘性远场改走 `x*x*sqrt(x)` 的实验（`133428382`）实测 29.03 s/100 步 = 290 ms/步，对 1 卡 **2.7×**（见
+  下方「远场幂形式改动实验」）。
   阶段级（g8，同作业两臂）：update_residuals 141→39（3.6×）、LU-SGS 两扫 105→57（1.85×）、时间步 14.6→6.0
   （2.4×）、更新 2.4→2.2、边界 284（straggler）→1.6。≥16 rank/卡的 HIP 档（730–1,026 s/100 步）是共卡争用数据，
   不能当多卡结论；**Release 口径的「每卡 8 rank」多卡数据尚未测**（`133399190` 是 -O0）。
@@ -303,6 +305,34 @@ stash 树 `af162cada`，binary `bd6ae4a3`，`build-flags.txt`：Release / `-O3 -
   - `x*x*sqrt(x)` 虽然是纯算术（会最快），但它改动物 oracle 的每一位远场值；真正干净的做法是**没有慢路径的现代
     libm pow**（glibc ≥ 2.28 / CORE-MATH 式正确舍入实现），预期逐位相同但 glibc 2.17 的 pow 并非 100% 正确舍入
     （最大 0.523 ulp），要过标准阶梯和 strict 1e-15 基线才能确认——都未实测。
+- **远场幂形式改动实验：粘性路径也走 `x*x*sqrt(x)`（2026-12-31 晚，`133428382`，`of-ffpow.sh`，快照 stash 树
+  `157a83d2`，binary `34619add`，Release：host `-O3`、HIP `-fno-fast-math -ffp-contract=off`；**源码改动未提交**，
+  等基线决策）**：host `FarFieldPower` 去掉 `vismodel == INVISCID` 守卫，device `BoundaryPower` 去掉 `inviscid`
+  参数（三处调用点同步）——两边必须同改，否则重演 B.4.1 的「两臂差 1 ulp」。阶梯 selfcheck 8 zone/20 步 →
+  scale 8 zone/100 步 → gate 1 zone/200 步 → cpureg，每站把新两臂与旧两臂逐值对比（`oldnew-<tag>.tsv`：
+  res/turbres/aero 文本逐值，`restart/flow.dat` 按 float64 字）。
+  - **性能（实测）**：CPU 臂 8 zone/100 步 `Time elapsed` 55.49 → 29.03 s（**555 → 290 ms/步，1.91×**）；
+    `boundary_face_bc_farfield` 在 zone 2–5 由 246–298 ms/步降到 0.15–0.21 ms/步，`calc_boundary` 每 rank
+    3.2–4.2 ms/步；1 zone/200 步 772.71 → 585.07 s（3,864 → 2,925 ms/步，远场行 940 → 0.74 ms/步）。
+    HIP 臂不变（183.48 s）。8 核对 1 卡 5.1× → **2.7×**。
+  - **一致性（实测）**：selfcheck UPDATE 160 / LUSGS 320 / TIMESTEP 480 全部 `differing=0、worst_rel=0`，粘性
+    160 PASS/0 FAIL，0 `HIP_HOOK_DECLINED`；1 zone/200 步跨后端 residual 2.202286e-20（row 167/field 6）、
+    aero 0——与改动前同一个两臂差，host/device 对齐保持。
+  - **与原形式的数值差异（实测，两臂同幅）**：m6wing 1 zone/200 步的 res（1200 值）、turbres（400）、aero（2800）
+    **逐位相同**；8 zone 20 步与 100 步的 res、aero 同样逐位相同。重启场 `restart/flow.dat`（20 数组 × 317,952 字）
+    113,313 字不同（1.78%），全部 ≤ 4.44e-16 绝对：ρ 与 ρE 的 6,144 个远场 ghost 值各差恰好 1 ulp（直接效应），
+    ρu/ρv ghost 值 24/309 个差 ≤ 4 ulp，其余约 83k 字是内部单元里量级 < 1e-15 的 w 动量（自由流「数值零」）。
+    **没有任何 ≥ 1e-12 量级的内部值改变**（新 HIP 臂 vs 旧 HIP 臂 113,716 字，同一最大差）。
+  - **CPU 五算例（实测）**：normal 5/5；strict **4/5**——`plateuns2dslau2_34950_35000` 从 0.0（与基线逐位相同）
+    变成 max_abs 1.437e-15（容差是绝对 1e-15）。新旧 res.dat 直接对比：该例能量残差 res5 = 3.29e-8，处在
+    35,000 步后的舍入噪声底，续算第一步相对就差 1.3e-10，随后在 4e-18–1.4e-15 之间抖动，不是逐步放大。其余
+    四例新旧最大绝对差 5.2e-18（plate）、6.0e-19（rae2822）、3.2e-17（turbplate）、5.4e-20（m6wing），都过 strict。
+  - HIP contract 段因 cpureg 失败未跑（首败即停）；device 代码已编译并通过 200 步 full-dev 门禁。
+  - **结论**：精度量级不变（两形式与精确 x^2.5 都相差 ≤ 1 ulp），但 oracle 的位变了；失败的那一例是处在
+    舍入噪声底的续算，strict 对它本质是逐位可复现性检查（见 DEVELOPMENT_PRINCIPLES §9）。**采纳与否、是否
+    重定该例基线由用户决策**；「快且逐位不变」只剩 vendored 正确舍入 pow 或 glibc ≥ 2.28 运行环境，均未做。
+    若采纳：同一提交补 `FarFieldPower` 契约单测（γ=1.4 返回 `x*x*sqrt(x)`；与精确 x^2.5 相差 ≤ 1 ulp），
+    并把 HIP contract 段跑完。
 
 **第二偏差邻域二分（降级为后续，原设计保留）**：把 TRACE_QSUM 的 owned-cell 校验和推广到 `TRACE_RHS`
 的 `AFTER_INV`/`AFTER_VIS` 点与梯度场，按内部 / 接口邻接 owned / 边界邻接 owned 分别归约，8 步 trace 比两臂
@@ -576,6 +606,12 @@ LU-SGS 流场更新同样过阶梯入白名单（`133420348`），`HipProduction
 - **pow 伪影的替代形式 A/B（2026-12-31 晚，binary `5b600105`）**：`evidence/paired-ab/133426004`（trace 段：
   逐位比较；ab8 段：plain vs `exp(y*log x)` 的 20 步区间与 res.dat 比较）、`evidence/probe/133426565`
   （按步 pow 成本与参数，`POWSTEP` 行在 `run.log`，墙钟在 `logs/std.out.133426565`）。
+- **远场幂形式改动实验（2026-12-31 晚，stash 树 `157a83d2`）**：`evidence/gate/133428382`（`xb-selfcheck/`、
+  `xb-scale/`、`xb-gate/` 各带两臂 case 目录与 per-rank 阶段表，`oldnew-{selfcheck,scale,gate}.tsv` 新旧逐值对比，
+  `cpureg.log`、`build-flags.txt`）；`evidence/cpu-regression/133428382/{strict,normal}.log` 与
+  `work/cpu-strict/cfd/*/results/res.dat`（新旧直接对比的另一端在 `133420348` 同路径）；1 zone 两臂旧/新
+  `restart/flow.dat` 的逐数组分析（20 字节头 + 20×317,952 个 float64）只在本机做过，脚本在 `of-ffpow.sh` 的
+  `compare_against` 里。对照：`evidence/gate/133420348`（selfcheck/gate 旧两臂）、`133413563/g8/xb`（scale 旧两臂）。
 - **边界 BC 归因（2026-12-31 晚，stash 树 `5d2f4ffb`）**：`evidence/probe/133422934`（family 分项 + 面数普查；
   pow 段因脚本路径笔误未跑）、`evidence/probe/133423802`（完整三段：family / pow / micro）、
   `evidence/probe/133424633`（MXCSR 相位）、`evidence/probe/133424950`（参数级 `POWSLOW` 行在 `run-shim.log`）。
@@ -604,6 +640,8 @@ consume 两次 8 zone 门禁；`OF_BUILD_TYPE=Release` **必设**、`OF_SNAPSHOT
 汇总已含 `interface_host_mpi`/post 并打印两臂墙钟）；**晚间接手后新增**：`of-wlgate.sh`（白名单四段阶梯：
 `OF_STAGES="selfcheck gate cpureg contract"`，默认 Release、HIP 臂不传显式 enable 开关，证据在
 `evidence/gate/<jobid>/` + `evidence/cpu-regression/<jobid>/`，每段 verdict 进 `verdict.txt`，首段失败即停）、
+`of-ffpow.sh`（远场幂形式改动阶梯：selfcheck → scale（8 zone 100 步）→ gate → cpureg → contract，每站
+新旧两臂逐值对比，`OF_OLD_WL`/`OF_OLD_LD` 指定旧证据根）、
 `of-bcprobe.sh`（边界 BC 归因探针：按 BC family 分项 + 面数普查 + `LD_PRELOAD` pow 计时 + pow 微基准，
 `OF_STAGES="family pow micro"`，证据在 `evidence/probe/<jobid>/`）、`of-fpenv.sh`（host 浮点环境探针：MXCSR
 相位切换、`POWSLOW` 参数级采样、FTZ/DAZ 与 `hipInit` 后的 pow 微基准；**不重建**，复用 `build/app`，

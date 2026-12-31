@@ -347,6 +347,16 @@ fixing commit or test where useful, and update the rule if later evidence change
 | Guard | `boundary_calc_face_bc` is split by BC family (`boundary_face_bc_*` stage rows) and `BC_REGION_CENSUS` prints faces per zone whenever the stage profiler is on; cluster scripts `of-bcprobe.sh` (family split, pow trace, micro-benchmark) and `of-fpenv.sh` (control-state phases, slow-call argument capture, no rebuild) reproduce the attribution. |
 | Scope | Every CPU baseline, CPU/GPU ratio and "cores per card" statement derived from the Kunshan workspace build, and any future "fixed cost" seen in a host stage. |
 
+### Recorded lesson: a strict comparison at the rounding-noise floor is a bitwise-reproducibility check, not an accuracy measure
+
+| Field | What to record |
+|---|---|
+| Symptom | Replacing `pow(v, 2.5)` by `v*v*sqrt(v)` in the far-field BC (both forms within 1 ulp of the exact power; host and device changed together) left the flagship's residual and force histories bitwise identical over 200 steps and moved only 1.78% of the restart words by <= 4.4e-16, yet the CPU strict suite went 5/5 -> 4/5: `plateuns2dslau2_34950_35000` reported max_abs 1.437e-15 against an absolute 1e-15 tolerance, where it had been exactly 0.0. |
+| Root cause | The case is a 50-step continuation of a 34,950-step run whose residuals are 1e-10 to 3e-8, the roundoff floor of the iteration. At that level a residual value is accumulated rounding noise: a 1-ulp change in one flux term shows up as a 1e-10 relative change on the very first continued step and jitters in the 1e-18 to 1e-15 band afterwards. The previous run reproduced the baseline bit for bit only because it used the same arithmetic on the same libm. |
+| Rule | Read the magnitude of a failing strict residual before reading its tolerance. If the field is at 1e-10..1e-8, the comparison tests bitwise reproducibility of rounding noise, and any legitimate change of arithmetic form, compiler optimisation or libm fails it without any loss of accuracy. Say so explicitly; then either regenerate the baseline under review or keep the old form. Do not widen the tolerance, and do not describe the failure as a precision problem. Changes this small are proved by direct old-vs-new token and word comparison (residual/aerodynamic histories and restart arrays), never by the suite verdict alone. |
+| Guard | The CPU strict suite catches it (its verdict is a decision point, not a bug report); `of-ffpow.sh` writes `oldnew-<stage>.tsv` with per-file differing-value counts and worst differences for both arms whenever an arithmetic form changes. A continuation case at the floor stays in the suite as a reproducibility sentinel. |
+| Scope | Any change to a kernel's arithmetic form, to libm usage (`pow`/`exp`/`sqrt` rewrites), to the optimisation flags of the host build, or to the platform, judged against the strict residual baselines. |
+
 
 ## 10. Practical text-output review checklist
 

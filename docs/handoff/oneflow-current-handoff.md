@@ -107,6 +107,7 @@ $HOME/oneflow/scripts/of-nanfix-gate.slurm             # L4 修复门禁：同�
 $HOME/oneflow/scripts/of-wlgate.sh                     # 白名单四段阶梯：selfcheck → 1 zone 200 步 → CPU 五算例 → HIP contract（Release，8 核 1 卡，2 h）
 $HOME/oneflow/scripts/of-bcprobe.sh                    # 边界 BC 归因探针：BC family 分项、面数普查、LD_PRELOAD pow 计时
 $HOME/oneflow/scripts/of-fpenv.sh                      # host 浮点环境探针（不重建）：MXCSR 相位、POWSLOW 参数采样、hipInit 后 pow 微基准
+$HOME/oneflow/scripts/of-ffpow.sh                      # 远场幂形式改动阶梯：selfcheck/scale/gate/cpureg/contract + 新旧两臂逐值对比（8 核 1 卡，3 h）
 $HOME/oneflow/scripts/cleanup.sh                      # 日志/快照/attic 轮转
 
 # 提交（唯一方式，OpenAPI）
@@ -253,10 +254,22 @@ TIMESTEP 480/480、粘性 160 PASS/0 FAIL，全部 `differing=0、worst_rel=0`�
 失败作业 `133419411` 只败在 run root 预建（见 §5）。`cross-backend.tsv` 的 `flow` 行自 `133286598` 起就是
 `binary_byte_diff`：已知设计差异（HIP 的 restart dump 重建历史层，level1 两臂机器精度一致），不参与判负。
 
-**下一步（B.5，顺序）**：① LU-SGS 扫的 launch/staging（每 rank 每扫 ~110 次 tiny launch，8 zone 两扫 57 ms/步是
+**⏸ 远场幂形式改动实验（`133428382`，`of-ffpow.sh`，stash 树 `157a83d2`，binary `34619add`，Release）——源码改动在
+工作树未提交，等用户决策**：host `FarFieldPower` 与 device `BoundaryPower` 在粘性时也走 `x*x*sqrt(x)`（两边必须
+同改）。实测：CPU 8 zone/100 步 55.49 → 29.03 s（555 → 290 ms/步，1.91×；远场行 246–298 → 0.15–0.21 ms/步），
+1 zone/200 步 772.71 → 585.07 s，HIP 183.48 s 不变，8 核对 1 卡 2.7×；selfcheck 全清、跨后端 residual 仍
+2.202286e-20；m6wing 的 res/turbres/aero 新旧逐位相同（20/100/200 步），重启场只有远场 ghost 值差 1 ulp 和
+数值零量级的 w 动量字变（113,313/6,359,040 字，全部 ≤ 4.44e-16）；CPU 五算例 normal 5/5、**strict 4/5**：
+`plateuns2dslau2_34950_35000` 从 0.0 变成 1.437e-15（能量残差 3.29e-8 正在舍入噪声底，续算首步即差 1.3e-10 相对）。
+HIP contract 段未跑。教训进了 DEVELOPMENT_PRINCIPLES §9「舍入噪声底上的 strict 是逐位复现检查」。
+本地留了安全引用 `git branch ffpow-form`（= 157a83d2）；要恢复干净的树：`git checkout -- codes/`。
+
+**下一步（B.5，顺序）**：⓪ 先定远场幂形式：(a) 采纳——提交源码 + 重定 `plateuns2dslau2_34950_35000` 基线 +
+补 `FarFieldPower` 契约单测 + 跑完 contract 段；(b) 回退到 `pow`，接受昆山 CPU 基线含 glibc 2.17 伪影；
+(c) vendored 正确舍入 pow / glibc ≥ 2.28 容器（新切片，先验证逐位）。① LU-SGS 扫的 launch/staging（每 rank 每扫 ~110 次 tiny launch，8 zone 两扫 57 ms/步是
    HIP 臂最大项；1 zone 下两扫 426 ms/步 只比 CPU 快 2.4×）；② 粘性阶段 host 开销（`rhs_viscous` ~30 ms/步：
    host 温度梯度与 v_upload/v_download）；③ Release 口径「每卡 8 rank」的多卡数据（现有多卡数字都是 -O0）；
-   ④ 是否消除 CPU 基线里的 glibc 2.17 `pow` 伪影——会动 host oracle 的浮点路径，需用户显式评审；⑤ 第二偏差
+   ④ （已由上方实验回答「会变多少」，只差决策）；⑤ 第二偏差
    邻域二分（原设计保留）。**不得声称 8 zone 通过**（residual 仍是已知第二偏差）。
 
 ## 5. 已知坑与设计约束（只加有长期价值的）
@@ -330,6 +343,14 @@ TIMESTEP 480/480、粘性 160 PASS/0 FAIL，全部 `differing=0、worst_rel=0`�
   `of-wlgate.sh` 的「wall」都是这个数，且 `head -1` 取的是**最先打印的 rank**。单线程、CPU 忙的 rank（CPU 臂的
   慢 rank、HIP 自旋等待）CPU 时间 ≈ 墙钟；等待中的 rank 不计 MPI 等待。要真墙钟就在 `mpirun` 外用
   `date +%s.%N` 包一层（`of-powstep.sh` 的做法，`mpirun_wall_seconds`），别再拿复制来的 case 直接比区间。
+- **`scnet.py wait` 最多等 600 s、全局 `--timeout` 上限 3600 s**：超限直接报错返回（不是作业结束），长作业用
+  「`job` 查状态 + `sleep 60` 循环」放后台轮询；本轮两次误以为作业已结束。
+- **20 字节头 + float64 的重启场比较只对单 rank 成立**：8 zone 的 `restart/flow.dat` 大小不是 20 mod 8 的余数
+  对齐（83,931,552 B），`of-ffpow.sh` 的 `compare_against` 对多区文件只报 `payload_not_f64_multiple`，
+  多区新旧对比要看 res/turbres/aero 行，或另写布局感知的读取。
+- **strict 的 1e-15 是绝对容差**：`plateuns2dslau2_34950_35000` 在 35,000 步后残差 1e-10–3e-8，任何 1 ulp 的
+  算术改动都会让它在 1e-15 量级失败（本轮 pow → `x*x*sqrt(x)`：0.0 → 1.437e-15）。这是逐位复现性失败，
+  不是精度损失；处理方式只能是可以重定基线，不能悄悄放宽容差。
 - **OpenAPI `logs` 对含非 UTF-8 字节的文件返回 0 行**（`total_lines: 0`，文件其实有内容；本轮
   `std.out.133426004`/`133426565` 中招）：改用 `download` 拉回本地，再 `LC_ALL=C iconv -c` 过滤后读。
   macOS 的 `cut` 遇到非法字节会直接 "Illegal byte sequence" 截断输出，别误判为文件为空。

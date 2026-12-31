@@ -151,7 +151,19 @@ source and tests. A plan describes intent, not proof that a feature or test exis
   29 us per call, so the 8-zone/8-core CPU arm goes 55 s -> 32.7 s per 100
   steps (1.68x) and would reach ~26.5 s (~2.1x) only with a pow that has no
   slow path (modern libm; projection from the measured 265 ms/step balanced
-  compute, not measured). The merged max-over-ranks stage table had
+  compute, not measured). Form change tried (gate `133428382`, snapshot
+  tree `157a83d2`, Release, host+device): `x*x*sqrt(x)` for the viscous far
+  field too removes the artifact (8-core CPU 555 -> 290 ms/step, 1.91x, 8
+  cores vs one DCU 5.1x -> 2.7x; HIP unchanged); in-place selfchecks clean,
+  cross-backend residual still 2.202286e-20; m6wing res/turbres/aero bitwise
+  identical to the old form over 20/100/200 steps, restart state differs
+  only in far-field ghost values (1 ulp) and numerically-zero w-momentum
+  words (<= 4.4e-16); CPU five-case normal 5/5 but strict 4/5:
+  `plateuns2dslau2_34950_35000` 0.0 -> 1.437e-15 because its energy
+  residual sits at the rounding-noise floor. Decision pending (Blocked, user
+  review): adopt + regenerate that baseline, revert to pow, or vendor a
+  correctly-rounded pow. The source change is uncommitted in the working
+  tree (local ref `ffpow-form`). The merged max-over-ranks stage table had
   made it look like a single slow zone - attribution needs the per-rank
   tables. HIP rungs with >=16 ranks per card (730-1,026 s per 100 steps) are
   contention data, not multi-card results; Release-basis 8-ranks-per-card
