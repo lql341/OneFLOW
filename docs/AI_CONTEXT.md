@@ -125,13 +125,25 @@ source and tests. A plan describes intent, not proof that a feature or test exis
   boundary stage scales linearly from 16 cores up (2.00x / 2.07x / 1.99x per
   doubling); only 8->16 is sublinear (1.26x, per-cell costs of the residual
   and LU-SGS stages rise once 16 ranks share a node and then stay flat).
-  **Correction of the "zone 3 straggler"**: the CPU arm's
-  `boundary_calc_face_bc` cost is a partition- and optimization-independent
-  **~0.97 s/step for the whole grid** carried by half of the zones (g8: ranks
-  2/3/4/5 at 242/284/238/201 ms/step; per-rank sums 967-976 ms/step at every
-  rung; the 1-zone -O0 run shows the same 965 ms/step, and the Release 1-zone
-  gate 1,018 ms/step). It is not compiler-optimizable arithmetic; which BC
-  family owns it is the next probe. The merged max-over-ranks stage table had
+  **The "zone 3 straggler" is attributed (evening, jobs `133422934` to
+  `133424950`)**: the CPU arm's boundary cost is a partition- and
+  optimization-independent **~0.97 s/step** that lives entirely in
+  `NsBcSolver::FarFieldBc` - every far-field face costs 161 us while
+  wall/symmetry/outflow faces cost ~50 ns, and the 6,144 far-field faces sit
+  exactly in zones 2/3/4/5, which is why those four ranks looked slow and the
+  other four waited in `interface_host_mpi` (per-rank sums 967-976 ms/step at
+  every rung; 1 zone: 965 ms/step at -O0, 1,018 at Release). The actual call
+  is `pow(1 + 2^-52, 2.5 + 1 ulp)` (free stream to the last bit) and **glibc
+  2.17 on Kunshan (CentOS 7.6) takes ~153 us per such call** (its critical
+  region multi-precision path); `pow(1 + 1e-9, 2.5)` costs 63 ns in the same
+  environment, glibc >= 2.28 has no slow path, and the host FP control state
+  (MXCSR / FTZ / DAZ / `hipInit`) was excluded by switching it inside the
+  running process. So this is a **platform libm artifact, not a solver
+  algorithm problem**; the HIP arm is unaffected (device boundary, 1.6
+  ms/step). Removing it changes the host oracle's floating-point path and
+  needs explicit review; until then every CPU number is quoted with the
+  artifact (8-core CPU: 555 ms/step with it, ~261 without; one DCU ~90-110
+  cores with it, ~35-45 without). The merged max-over-ranks stage table had
   made it look like a single slow zone - attribution needs the per-rank
   tables. HIP rungs with >=16 ranks per card (730-1,026 s per 100 steps) are
   contention data, not multi-card results; Release-basis 8-ranks-per-card
@@ -159,15 +171,17 @@ source and tests. A plan describes intent, not proof that a feature or test exis
   topology measured on
   b13r2n04: Hygon C86 7185, 32 cores per node, no SMT, one socket, four NUMA
   nodes - the ladder's "cores" are physical cores.
-- **Next action (performance mainline, in order)**: (1) attribute the
-  boundary BC cost by BC family (per-family stage split + face census +
-  `LD_PRELOAD` pow timing, cluster script `of-bcprobe.sh`) - it decides
-  whether an 8-core CPU is 555 or 261 ms/step and whether one DCU is ~100 or
-  ~40 cores; (2) cut the LU-SGS launch/staging cost (~110 tiny level launches
-  per sweep per rank; two sweeps = 57 ms/step, the largest HIP stage) and the
-  viscous stage's host overhead (`rhs_viscous` ~30 ms/step); (3) measure the
-  Release-basis multi-card ladder at 8 ranks per card; (4) bisect the 8-zone
-  roundoff deviation (design kept in the Living TODO).
+- **Next action (performance mainline, in order)**: (1) cut the LU-SGS
+  launch/staging cost (~110 tiny level launches per sweep per rank; two
+  sweeps = 57 ms/step at 8 zones, the largest HIP stage, and 426 ms/step at
+  one zone against the CPU's 1,019) and the viscous stage's host overhead
+  (`rhs_viscous` ~30 ms/step: host temperature gradient, flux download and
+  assembly); (2) measure the Release-basis multi-card ladder at 8 ranks per
+  card; (3) decide whether to remove the glibc 2.17 `pow` artifact from the
+  CPU baseline (vendor a correctly rounded pow, a newer-glibc container, or a
+  reviewed rewrite of the far-field arithmetic) - it changes the host
+  oracle's floating-point path and needs explicit review; (4) bisect the
+  8-zone roundoff deviation (design kept in the Living TODO).
   The SA sweep guard fix is deferred: the LU-SGS task chain has no `SOL_TURB`, so the SA
   device sweep has no production consumer.
 - **NS LU-SGS device sweep (2026-12-30, jobs `133276462`/`133277039`)**: built per the plan

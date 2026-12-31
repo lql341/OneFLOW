@@ -337,6 +337,16 @@ fixing commit or test where useful, and update the rule if later evidence change
 | Guard | `build-accel.sh --build-type` prints the chosen type and the probe scripts tee `build-flags.txt` next to the evidence; `OneFLOWAccelSDK.cmake` adds `-fno-fast-math -ffp-contract=off` regardless of build type and only delegates the optimization level to it. |
 | Scope | Any performance claim from the Kunshan workspace build, CPU baselines, and the CPU/GPU ratios derived from them. |
 
+### Recorded lesson: attribute a fixed stage cost to the library call before touching the algorithm
+
+| Field | What to record |
+|---|---|
+| Symptom | The CPU arm of the 8-zone flagship paid a partition-independent ~1 s/step in one host stage (`boundary_calc_face_bc`), the same at -O0 and -O3. The merged max-over-ranks stage table showed it as one slow zone with seven ranks waiting in `interface_host_mpi`, and a zone-specific BC investigation (and a partition re-balance) were about to be planned on that reading. Every CPU/GPU ratio on the platform carried it: the 8-core CPU looked 2.1x slower than its balanced work. |
+| Root cause | Four of the eight zones owned all 6,144 far-field faces (`BC_REGION_CENSUS`), and `NsBcSolver::FarFieldBc` calls `pow` on each. The argument is the free-stream density to the last bit, `pow(1 + 2^-52, 2.5 + 1 ulp)`, which glibc 2.17 (the Kunshan CentOS 7.6 userland) routes into its critical-region multi-precision path at ~153 us per call; `pow(1 + 1e-9, 2.5)` costs 63 ns in the same process, glibc >= 2.28 has no such slow path, and the host FP control state (MXCSR, FTZ/DAZ, `hipInit`) was excluded by switching it inside the running process. A library artifact of the platform, not an algorithm problem; the device boundary is unaffected. |
+| Rule | A stage cost that does not move with the optimization level is not arithmetic: find the library call first. Split the timer by the dispatch identity (BC family), count the items behind it (faces per zone), then time the suspect library call inside the real process with an `LD_PRELOAD` tracer that prints its arguments in `%a` - and benchmark those exact arguments, because a plausible-looking argument (`1 + 1e-9`) missed the slow region by nine orders of magnitude. A CPU baseline measured on a platform with an old libm is a property of that platform: quote the glibc version with the number and state the artifact. Removing such an artifact changes the host oracle's floating-point path and needs the same explicit review as any numeric change. |
+| Guard | `boundary_calc_face_bc` is split by BC family (`boundary_face_bc_*` stage rows) and `BC_REGION_CENSUS` prints faces per zone whenever the stage profiler is on; cluster scripts `of-bcprobe.sh` (family split, pow trace, micro-benchmark) and `of-fpenv.sh` (control-state phases, slow-call argument capture, no rebuild) reproduce the attribution. |
+| Scope | Every CPU baseline, CPU/GPU ratio and "cores per card" statement derived from the Kunshan workspace build, and any future "fixed cost" seen in a host stage. |
+
 
 ## 10. Practical text-output review checklist
 

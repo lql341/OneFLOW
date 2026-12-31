@@ -29,6 +29,7 @@ License
 #include "UnsGrid.h"
 #include "DataBase.h"
 #include "Zone.h"
+#include "ZoneState.h"
 #include "FaceMesh.h"
 #include "CellMesh.h"
 #include "FaceTopo.h"
@@ -38,8 +39,79 @@ License
 #include "StageProfiler.h"
 
 #include <chrono>
+#include <iostream>
+#include <set>
 
 BeginNameSpace( ONEFLOW )
+
+namespace
+{
+
+// Host BC families as dispatched by NsBcSolver::SetBc.  The per-face cost
+// differs by orders of magnitude between them (only the characteristic far
+// field calls libm), and the aggregate boundary_calc_face_bc row cannot say
+// which one a slow zone is paying: on the 8-zone flagship the four zones that
+// own the far-field faces showed 0.2-0.3 s/step in that row, the other four
+// ~0, and the family behind the cost only became visible with this split.
+enum FaceBcFamily
+{
+    FACE_BC_FARFIELD,
+    FACE_BC_WALL,
+    FACE_BC_SYMMETRY,
+    FACE_BC_OUTFLOW,
+    FACE_BC_INFLOW,
+    FACE_BC_INTERFACE,
+    FACE_BC_OTHER,
+    FACE_BC_FAMILY_COUNT
+};
+
+struct FaceBcFamilyName
+{
+    const char * label;
+    const char * stage;
+};
+
+const FaceBcFamilyName faceBcFamilyNames[ FACE_BC_FAMILY_COUNT ] =
+{
+    { "farfield", "boundary_face_bc_farfield" },
+    { "wall", "boundary_face_bc_wall" },
+    { "symmetry", "boundary_face_bc_symmetry" },
+    { "outflow", "boundary_face_bc_outflow" },
+    { "inflow", "boundary_face_bc_inflow" },
+    { "interface", "boundary_face_bc_interface" },
+    { "other", "boundary_face_bc_other" },
+};
+
+// Keyed by the member function actually dispatched, not by the BC enum, so a
+// remapped bcRegionMap cannot mislabel a region.
+FaceBcFamily ClassifyFaceBc( NsBcSolver::BcPointer bc )
+{
+    if ( bc == & NsBcSolver::FarFieldBc ) return FACE_BC_FARFIELD;
+    if ( bc == & NsBcSolver::AdiabaticVisWallBc
+         || bc == & NsBcSolver::IsothermalVisWallBc ) return FACE_BC_WALL;
+    if ( bc == & NsBcSolver::SymmetryBc ) return FACE_BC_SYMMETRY;
+    if ( bc == & NsBcSolver::OutFlowBc || bc == & NsBcSolver::PoleBc )
+        return FACE_BC_OUTFLOW;
+    if ( bc == & NsBcSolver::InFlowBc ) return FACE_BC_INFLOW;
+    if ( bc == & NsBcSolver::InterfaceBc ) return FACE_BC_INTERFACE;
+    return FACE_BC_OTHER;
+}
+
+// One line per BC region of a zone, printed once per process while the stage
+// profiler is on.  The family split of boundary_calc_face_bc says which BC
+// is slow; the face count here turns that into a per-face cost.
+void ReportBcRegionCensus( NsBcSolver::BcPointer bc, int region, int bctype, int nFaces )
+{
+    static std::set< long > reported;
+    const long key = 100000L * ZoneState::zid + region;
+    if ( ! reported.insert( key ).second ) return;
+    std::cout << "BC_REGION_CENSUS zone=" << ZoneState::zid
+              << " region=" << region << " bctype=" << bctype
+              << " family=" << faceBcFamilyNames[ ClassifyFaceBc( bc ) ].label
+              << " faces=" << nFaces << std::endl;
+}
+
+}
 
 UNsBcSolver::UNsBcSolver()
 {
@@ -98,6 +170,7 @@ void UNsBcSolver::CacheFieldPointers()
 
 void UNsBcSolver::CalcBc()
 {
+    static const bool detailEnabled = StageProfiler::Enabled();
     ug.nRegion = ug.bcRecord->GetBcInfo()->bcType.size();
 
     for ( int ir = 0; ir < ug.nRegion; ++ ir )
@@ -106,6 +179,7 @@ void UNsBcSolver::CalcBc()
         ug.bctype = ug.bcRecord->GetBcInfo()->bcType[ ir ];
         ug.nRBFace = ug.bcRecord->GetBcInfo()->bcFace[ ir ].size();
         this->SetBc();
+        if ( detailEnabled ) ReportBcRegionCensus( bcPointer, ir, ug.bctype, ug.nRBFace );
 
         this->CalcBcRegion();
     }
@@ -178,6 +252,8 @@ void UNsBcSolver::CalcBcRegion()
         StageProfiler::Record( "boundary_prepare_data", detailMs[ 1 ] );
         StageProfiler::Record( "boundary_calc_face_bc", detailMs[ 2 ] );
         StageProfiler::Record( "boundary_update_bc", detailMs[ 3 ] );
+        StageProfiler::Record(
+            faceBcFamilyNames[ ClassifyFaceBc( bcPointer ) ].stage, detailMs[ 2 ] );
     }
 }
 

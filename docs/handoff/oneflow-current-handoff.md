@@ -105,7 +105,8 @@ $HOME/oneflow/scripts/cpu-regression.slurm            # CPU 五算例 normal/str
 $HOME/oneflow/scripts/of-nantrace.slurm               # L4 诊断：sync→build→8 步两臂 trace→trace-lines.txt
 $HOME/oneflow/scripts/of-nanfix-gate.slurm             # L4 修复门禁：同流程不开 trace，OF_STEPS 默认 200，exit 跟 residual verdict
 $HOME/oneflow/scripts/of-wlgate.sh                     # 白名单四段阶梯：selfcheck → 1 zone 200 步 → CPU 五算例 → HIP contract（Release，8 核 1 卡，2 h）
-$HOME/oneflow/scripts/of-bcprobe.sh                    # 边界 BC 归因探针（已上传、首次运行前未验证）：BC family 分项、面数普查、LD_PRELOAD pow 计时
+$HOME/oneflow/scripts/of-bcprobe.sh                    # 边界 BC 归因探针：BC family 分项、面数普查、LD_PRELOAD pow 计时
+$HOME/oneflow/scripts/of-fpenv.sh                      # host 浮点环境探针（不重建）：MXCSR 相位、POWSLOW 参数采样、hipInit 后 pow 微基准
 $HOME/oneflow/scripts/cleanup.sh                      # 日志/快照/attic 轮转
 
 # 提交（唯一方式，OpenAPI）
@@ -227,14 +228,17 @@ selfcheck **128/128 逐位一致**（`LUSGS_SELFCHECK` 行在 `xb/hip.log`）；
    Release 口径 8 zone / 8 rank、100 步（`133413563`，per-rank 表）：HIP 臂（8 rank/1 卡，白名单前的
    时间步+更新设备路径）**~108 ms/步**（update_residuals 39、LU-SGS 两扫 57、接口等待 ≤16、时间步 6、
    post 4、边界 1.6、更新 2.2），墙钟 10.83 s；CPU 8 核 **555 ms/步**、墙钟 55.49 s ⇒ **5.1×**（去掉
-   边界 straggler 的均衡计算 261 ms/步 ⇒ ~2.4×）。Release 口径 CPU 强扩展阶梯（同作业，8/128 逻辑核）
+   边界 straggler 的均衡计算 261 ms/步 ⇒ ~2.4×）。Release 口径 CPU 强扩展阶梯（同作业，8/128 核；Hygon C86 7185，32 物理核/节点，无 SMT）
    555 / 335 / 208 / 130 / 79 ms/步，**16 核以上每翻倍 2.0×（线性），8→16 只有 1.26×**（残差与 LU-SGS 的
-   每 cell 成本在节点上活跃 rank 到 16 个时抬高后不再变化）；**1 张 DCU ≈ 90–110 逻辑核**（去掉 straggler
+   每 cell 成本在节点上活跃 rank 到 16 个时抬高后不再变化）；**1 张 DCU ≈ 90–110 核**（去掉 pow 伪影
    ≈ 35–45 核）。
    完整阶梯表与口径在 Living TODO「2026-12-31 下午重大修正」段。
-   **straggler 已修正**：不是 zone 3 特有。`boundary_calc_face_bc` 的大项在**一半的 zone** 上
-   （g8：rank 2/3/4/5 = 242/284/238/201 ms/步），per-rank 求和恒为 **~0.97 s/步**，与分区数和 -O 级别都
-   无关（1 zone -O0 也是 965 ms/步）⇒ 固定的库/系统级开销，`FarFieldBc` 的 `pow` 是唯一嫌疑、**未证实**。
+   **straggler 已归因**：不是 zone 3 特有，而是 `FarFieldBc` 的 `pow`。远场面恰好只在 zone 2/3/4/5
+   （6,144 面），`boundary_calc_face_bc` 的大项全在 `boundary_face_bc_farfield` 行，每面 ~161 µs；wall/symmetry/
+   outflow/interface 每面 0.04–0.06 µs。实际调用是 **`pow(1 + 2⁻⁵², 2.5 + 1ulp)`**（自由来流密度精确到末位），
+   **glibc 2.17（CentOS 7.6）的临界区多精度慢路径 153 µs/次**；同环境微基准 `pow(1+1e-9, 2.5)` 只要 63 ns，
+   MXCSR/FTZ/DAZ 与 `hipInit` 都已排除（`evidence/probe/133422934`–`133424950`）⇒ **平台 libm 伪影**，不是算法。
+   去伪影后 8 核 CPU ≈ 261 ms/步、每卡 ≈ 35–45 核。修复会动 host oracle 的浮点路径，**需显式评审后另起切片**。
    merged = max over ranks 的表曾把它显示成「只有 rank 3 慢」：归因必须看 per-rank 表。HIP 臂边界在设备上
    （1.6 ms/步），不受影响。
 
@@ -247,11 +251,11 @@ TIMESTEP 480/480、粘性 160 PASS/0 FAIL，全部 `differing=0、worst_rel=0`�
 失败作业 `133419411` 只败在 run root 预建（见 §5）。`cross-backend.tsv` 的 `flow` 行自 `133286598` 起就是
 `binary_byte_diff`：已知设计差异（HIP 的 restart dump 重建历史层，level1 两臂机器精度一致），不参与判负。
 
-**下一步（B.5，顺序）**：① 边界 BC 固定成本归因（集群侧 `of-bcprobe.sh` 已上传待跑：按 BC family 分项 + 面数普查 +
-   `LD_PRELOAD` pow 计时）；② LU-SGS 扫的 launch/staging（每 rank 每扫 ~110 次 tiny launch，两扫 57 ms/步是
-   HIP 臂最大项；1 zone 下两扫 426 ms/步 只比 CPU 快 2.4×）；③ 粘性阶段 host 开销（`rhs_viscous` ~30 ms/步：
-   host 温度梯度与 v_upload/v_download）；④ Release 口径「每卡 8 rank」的多卡数据（现有多卡数字都是 -O0）；
-   ⑤ 第二偏差邻域二分（原设计保留）。**不得声称 8 zone 通过**（residual 仍是已知第二偏差）。
+**下一步（B.5，顺序）**：① LU-SGS 扫的 launch/staging（每 rank 每扫 ~110 次 tiny launch，8 zone 两扫 57 ms/步是
+   HIP 臂最大项；1 zone 下两扫 426 ms/步 只比 CPU 快 2.4×）；② 粘性阶段 host 开销（`rhs_viscous` ~30 ms/步：
+   host 温度梯度与 v_upload/v_download）；③ Release 口径「每卡 8 rank」的多卡数据（现有多卡数字都是 -O0）；
+   ④ 是否消除 CPU 基线里的 glibc 2.17 `pow` 伪影——会动 host oracle 的浮点路径，需用户显式评审；⑤ 第二偏差
+   邻域二分（原设计保留）。**不得声称 8 zone 通过**（residual 仍是已知第二偏差）。
 
 ## 5. 已知坑与设计约束（只加有长期价值的）
 
@@ -314,6 +318,11 @@ TIMESTEP 480/480、粘性 160 PASS/0 FAIL，全部 `differing=0、worst_rel=0`�
   「straggler / MPI 慢」的结论先过一遍 per-rank 表，再看各 rank 求和是否守恒（守恒 = 固定成本）。
 - **OpenAPI `logs` 对大日志只返回文件头**：`hip.log` 里 selfcheck 行在作业内 `grep -c` 是 320，API 读回
   只有 48。计数、判负、最坏值一律由作业内脚本算好写到 stdout 或 verdict.txt，API 只读小文件。
+- **昆山是 glibc 2.17，`pow` 在临界区要 153 µs**：`pow(1 + 2⁻⁵², 2.5 + 1ulp)`（底数离 1 只有 1 ulp）走
+  多精度慢路径，而 `pow(1+1e-9, 2.5)` 只要 63 ns（glibc ≥ 2.28 无此慢路径）。`FarFieldBc` 每个远场面都踩中：
+  6,144 面 ≈ 1.0 s/步，且与 -O 级别无关。CPU 臂的任何「固定成本」先怀疑库函数，用 `LD_PRELOAD` 计时并打印
+  参数（`%a`）定位；别用「看起来差不多」的参数做微基准（`1+1e-9` 就漏了）。MXCSR/FTZ/DAZ 与 HIP 运行时
+  已用同进程相位切换排除，不要再查。
 - **cross-backend 门禁拒绝已存在的 run root**（`refusing to overwrite`，rc=2）：驱动脚本不要预先
   `mkdir -p` 运行根目录，只建父目录（`of-wlgate.sh` 首版为此白跑一次构建，`133419411`）。
 - **cross-backend 的 `rel=|d|/max(1,|a|,|b|)`**：残差 ~1e-6 量级时分母是 1，所谓 1e-12
@@ -400,7 +409,7 @@ TIMESTEP 480/480、粘性 160 PASS/0 FAIL，全部 `differing=0、worst_rel=0`�
   --dcus 16` 会被「node configuration not available」拒（每节点 16 卡超 4 上限）。
   4 节点 128 逻辑核阶梯的 Release 口径（`133413563`，`of-cpuscale.sh`）：CPU 8/16/32/64/128 核 =
   555/335/208/130/79 ms/步（100 步、zone=rank、manifest 全过）；8 rank/1 卡 = 108 ms/步 ⇒
-  1 卡 ≈ 90–110 逻辑核；同一作业 HIP 臂在 16–32 rank/卡 时 730–1,026 s/100 步，是共卡争用数据。
+  1 卡 ≈ 90–110 核（含 CPU 臂的 pow 伪影）；同一作业 HIP 臂在 16–32 rank/卡 时 730–1,026 s/100 步，是共卡争用数据。
   （`133387400` 的 2501/…/269 是 -O0 口径，只作历史记录。）
 - **`f2-main-solver-cross-backend-residual.sh` 的 `ONEFLOW_XB_RANK_VERIFIER` 是死参数**：脚本只在
   定义处做 `test -r`，从未调用；`verify-rank-utilization.py` 期望按 rank 分文件的 `*-<N>.tsv`，

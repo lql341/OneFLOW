@@ -63,10 +63,10 @@ aero 0、device-path usable（NaN 修复保持）。**结论：第二偏差在 s
    每次扫的 q/dq/rhs 上传（~5.7 MB/rank/扫）可改绑常驻 q/双向 level 缓存。
 8. 粘性阶段 host 开销 ~28 ms/步：host 温度梯度 `ut_grad`（~12 ms，可直接复用 device Green-Gauss，
    nEqu=1 跑 tempr）、`v_upload/v_download` + `flux_assembly`（~10 ms，面通量留在设备上直接累加进 residual）。
-9. **CPU 臂边界 BC 固定成本 ~0.97 s/步的归因**（阶梯实测后修正：不是 zone 3 特有，而是一类边界面摊在一半
-   zone 上、与 -O 级别和分区数都无关，见下方阶梯段）：下一步按 BC 类型给 `boundary_calc_face_bc` 分项计时
-   + 每 zone 的 BC 区域面数普查，先判别是 `FarFieldBc` 的 `pow` 还是别的；它决定 8 核 CPU 基线是 ~555 还是
-   ~261 ms/步，也决定「1 卡 ≈ 100 核」还是「≈ 40 核」的口径。
+9. ~~CPU 臂边界 BC 固定成本 ~0.97 s/步的归因~~（已完成，见下方「边界 BC 归因」）：全部是 `FarFieldBc` 的
+   `pow(1+2⁻⁵², 2.5+ulp)` 落在 glibc 2.17 的临界区慢路径，~155 µs/次——**平台 libm 伪影**，不是算法。
+   8 核 CPU 基线因此是「含伪影 555 / 去伪影 ~261 ms/步」两个口径；修复（换 libm / vendored 正确舍入 pow /
+   改 `FarFieldBc` 算术）会动 host oracle 的浮点路径，**需显式评审后另起切片**。
 
 **2026-12-30 LU-SGS 设备扫首版（HEAD `932aa5ced` + 新 kernel，作业 `133276462`/`133277039`）**：
 按上面第 2 条建成——`NsLusgsSweepView`（AccelViews.h）+ `LusgsSweepLevelKernel`（HipFluxBackend.hip，
@@ -203,11 +203,11 @@ Release 下两臂 res.dat 与 -O0 构建**逐字节相同**；LUSGS 320/320、TI
   242/284/238/201 ms/步，rank 0/1/6/7 ≈ 0.3 ms/步并在 `interface_host_mpi` 等 283–294 ms/步（rank 3
   的接口等待 ≈ 0.3，它就是被等的那个）。各档 per-rank 求和恒为 **967–976 ms/步**，与 1 zone/200 步 CPU 臂的
   965 ms/步（`133286598`，-O0）一致 ⇒ 这是整张网格的固定成本，**与分区数、与 -O 级别都无关**（-O0 与 -O3
-  同值 ⇒ 不是能被编译器优化的算术，疑为 libm/系统级开销：`FarFieldBc` 是唯一调 libm 的 host BC，每面 1–2 次
-  `pow`，**未证实**）。慢 zone 每面 26–37 µs，快 zone ~0.05 µs（每 zone 6.2k–8.2k 边界面）。
+  同值 ⇒ 不是能被编译器优化的算术；归因见下方「边界 BC 归因」：`FarFieldBc` 的 `pow` 落在 glibc 2.17 临界区
+  慢路径）。慢 zone 只有 1.3k–1.8k 个远场面，每面 ~161 µs；wall / symmetry / outflow / interface 每面 0.04–0.06 µs。
   merged = max over ranks 的表会把不同 rank 的大项并排显示，造成「只有 rank 3 慢」的错觉：**边界/接口等待的
   归因必须看 per-rank 表**。HIP 臂边界在设备上（1.6 ms/步），不受影响。
-- **Release 口径阶梯（`133413563`，4 节点 128 逻辑核 16 DCU，`build-flags.txt` = `Release` /
+- **Release 口径阶梯（`133413563`，4 节点 128 核 16 DCU，`build-flags.txt` = `Release` /
   `CMAKE_CXX_FLAGS_RELEASE=-O3 -DNDEBUG`；每档 100 步、zone=rank、manifest 全过；HIP 臂消费时间步+更新设备路径。
   HIP 每卡 ≥16 rank，只有 g8 是生产口径）**：
 
@@ -231,7 +231,7 @@ Release 下两臂 res.dat 与 -O0 构建**逐字节相同**；LUSGS 320/320、TI
   straggler：均衡计算每翻倍减半，最慢 zone 的边界份额只按 1.99× / 1.26× / 1.54× / 1.63× 降
   （284→143→113→73→45），各档其余 rank 的接口等待恰好等于这份差值。
 - **几核对 1 卡**：g8 HIP（8 rank/1 卡）= 108 ms/步（顶层阶段和 106，per-rank 109–112），落在 CPU 64 核（130）
-  与 128 核（79）之间，内插 **≈ 90–110 逻辑核 ≈ 1 张 DCU**；若 CPU 臂没有边界 straggler，同一曲线给出 ≈ 35–45 核。
+  与 128 核（79）之间，内插 **≈ 90–110 核 ≈ 1 张 DCU**；若 CPU 臂没有边界 straggler，同一曲线给出 ≈ 35–45 核。
   8 核 CPU 对 8 rank/1 卡 = **5.1×**（墙钟 55.49 vs 10.83 s；阶段和 547 vs 106 = 5.2×），去掉 straggler ≈ 2.4×。
   阶段级（g8，同作业两臂）：update_residuals 141→39（3.6×）、LU-SGS 两扫 105→57（1.85×）、时间步 14.6→6.0
   （2.4×）、更新 2.4→2.2、边界 284（straggler）→1.6。≥16 rank/卡的 HIP 档（730–1,026 s/100 步）是共卡争用数据，
@@ -256,10 +256,37 @@ stash 树 `af162cada`，binary `bd6ae4a3`，`build-flags.txt`：Release / `-O3 -
 - **CPU 五算例**：normal **5/5** + strict **5/5**（同一 Release 构建，约 3 min）。
 - **HIP contract**（快照新鲜解包目录）：preflight/config/build/test 全 0，`DCU_PREFLIGHT_PASS expected_arch=gfx906`，
   15 tests PASSED。
+
 首个作业 `133419411` 因脚本预建 run root 被门禁拒绝（build 正常），不是数值失败。至此 **1 核 / 1 卡 = 4.2×**、
-**8 核 / 1 卡 = 5.1×**（均 Release 口径、含 CPU 臂边界固定成本）；节点拓扑实测（b13r2n04）：Hygon C86 7185，
-32 核 / 节点、无 SMT、1 socket、4 NUMA 节点——阶梯里的「核」就是物理核，8→16 的每 cell 成本抬高的具体
-资源（带宽/缓存/NUMA 绑定）未归因。
+**8 核 / 1 卡 = 5.1×**（均 Release 口径、含 CPU 臂边界固定成本）。节点拓扑实测（b13 系列）：Hygon C86 7185，
+32 核 / 节点、无 SMT、1 socket、4 NUMA 节点——阶梯里的「核」就是物理核；8→16 时每 cell 成本抬高的具体资源
+（带宽/缓存/NUMA 绑定）未归因。
+
+**边界 BC 归因（2026-12-31 晚，`of-bcprobe.sh` / `of-fpenv.sh`，stash 树 `5d2f4ffb`，binary `5b600105`，Release，
+8 zone / 20 步）**：`boundary_calc_face_bc` 按 BC family 分项（新 stage 行 `boundary_face_bc_<family>`）+
+`BC_REGION_CENSUS` 面数普查（CPU 臂，两次作业同值）：
+
+  | zone | 远场面 | farfield ms/步 | 每面 µs | 其它 family 合计 ms/步 |
+  |---:|---:|---:|---:|---:|
+  | 2 | 1,524 | 246–252 | 163 | 0.3 |
+  | 3 | 1,827 | 296–298 | 162 | 0.2 |
+  | 4 | 1,504 | 243–249 | 163 | 0.3 |
+  | 5 | 1,289 | 208–210 | 162 | 0.2 |
+  | 0 / 1 / 6 / 7 | 0（只有 wall + symmetry；7 还有 outflow） | 0 | — | 0.3–0.4 |
+
+- 远场面**恰好只在 zone 2/3/4/5**，与四个「慢 zone」逐一对应。HIP 臂各 family 行全 0（边界全在设备上）。
+- `LD_PRELOAD` pow 计时（`133423802`，res.dat 与不带 shim 的 CPU 臂逐字节相同）：四个带远场面的 rank 每步
+  ~1,400–2,300 次 `pow`，**105–158 µs/次**，20 步合计 20.2 s ≈ 1.0 s/步，与边界计时逐 rank 吻合；provider
+  `/lib64/libm.so.6`；同环境微基准 `pow(1+1e-9, 2.5)` 等只要 **63–77 ns**。
+- 排除浮点控制状态（`133424633`）：MXCSR 在 loader 时 0x1fa0、首次 pow 时 0x1fa1（无 FTZ/DAZ），同进程内
+  「原样 → 默认 → FTZ|DAZ」切换时每次 pow 都还是 154–168 µs；`hipInit(0)` 前后的微基准都是 ~65 ns。
+- **参数级定位（`133424950`）**：`FarFieldBc` 实际调的是 **`pow(1 + 2⁻⁵², 2.5 + 1ulp)`**（自由来流密度精确到
+  末位，结果 `1 + 3·2⁻⁵²`），**同一组参数重复 2000 次仍是 153 µs/次** ⇒ glibc 2.17（CentOS 7.6）`pow` 的临界区
+  （x 离 1 仅 1 ulp）多精度慢路径；`x = 1+1e-9` 不进临界区所以只要 63 ns；glibc ≥ 2.28 的 pow 没有慢路径。
+- **结论**：CPU 臂阶梯里的边界成本是**昆山平台老 glibc 的 libm 伪影**，不是求解器算法或分区问题（wall /
+  symmetry 每 ~1k 面只要 0.08 ms/步）。去伪影后 8 核 CPU ≈ 均衡计算 261 ms/步、每卡等价 ≈ 35–45 核。
+  修复会改 host oracle 的浮点路径（换 libm / vendored 正确舍入 pow / 改 `FarFieldBc` 算术），需显式评审后
+  另起切片；在此之前 CPU 数字一律注明「含 glibc 2.17 pow 伪影：8 核最慢 zone ~0.29 s/步」。
 
 **第二偏差邻域二分（降级为后续，原设计保留）**：把 TRACE_QSUM 的 owned-cell 校验和推广到 `TRACE_RHS`
 的 `AFTER_INV`/`AFTER_VIS` 点与梯度场，按内部 / 接口邻接 owned / 边界邻接 owned 分别归约，8 步 trace 比两臂
@@ -530,6 +557,9 @@ LU-SGS 流场更新同样过阶梯入白名单（`133420348`），`HipProduction
   selfcheck 模式四项全 0；per-rank stage 表；HIP ~139 ms/步 vs CPU ~566）；`evidence/gate/133413563`
   （Release 口径 CPU 强扩展阶梯 8/16/32/64/128，每档 100 步：墙钟在 `logs/std.out.133413563`，
   per-rank 表 `g<N>/xb/{cpu,hip}-stage-<rank>.tsv`，merged 表 `g<N>/xb/*-stage.tsv`，`build-flags.txt`）。
+- **边界 BC 归因（2026-12-31 晚，stash 树 `5d2f4ffb`）**：`evidence/probe/133422934`（family 分项 + 面数普查；
+  pow 段因脚本路径笔误未跑）、`evidence/probe/133423802`（完整三段：family / pow / micro）、
+  `evidence/probe/133424633`（MXCSR 相位）、`evidence/probe/133424950`（参数级 `POWSLOW` 行在 `run-shim.log`）。
 - **B.5 白名单阶梯第二轮（2026-12-31 晚，stash 树 `af162cada`）**：`evidence/gate/133420348`
   （`xb-selfcheck/`、`xb-gate/`、`cpureg.log`、`contract-result.txt`、`build-flags.txt`、节点拓扑在
   `logs/std.out.133420348`）；`evidence/gate/133419411` 是 run root 冲突的失败作业（只有构建证据）。
@@ -555,8 +585,10 @@ consume 两次 8 zone 门禁；`OF_BUILD_TYPE=Release` **必设**、`OF_SNAPSHOT
 汇总已含 `interface_host_mpi`/post 并打印两臂墙钟）；**晚间接手后新增**：`of-wlgate.sh`（白名单四段阶梯：
 `OF_STAGES="selfcheck gate cpureg contract"`，默认 Release、HIP 臂不传显式 enable 开关，证据在
 `evidence/gate/<jobid>/` + `evidence/cpu-regression/<jobid>/`，每段 verdict 进 `verdict.txt`，首段失败即停）、
-`of-bcprobe.sh`（边界 BC 归因探针，已上传、首次运行前未验证：按 BC family 分项 + 面数普查 + `LD_PRELOAD` pow
-计时 + pow 微基准，证据在 `evidence/probe/<jobid>/`）。这些脚本都先打印节点拓扑并核对 `build-flags.txt`。
+`of-bcprobe.sh`（边界 BC 归因探针：按 BC family 分项 + 面数普查 + `LD_PRELOAD` pow 计时 + pow 微基准，
+`OF_STAGES="family pow micro"`，证据在 `evidence/probe/<jobid>/`）、`of-fpenv.sh`（host 浮点环境探针：MXCSR
+相位切换、`POWSLOW` 参数级采样、FTZ/DAZ 与 `hipInit` 后的 pow 微基准；**不重建**，复用 `build/app`，
+`OF_SNAP_JOB` 指定从哪个作业的 `xb-family/case-cpu` 复制算例）。这些脚本都先打印节点拓扑并核对 `build-flags.txt`。
 提交模板：`--nodes N --cpus 32 --dcus 4 --memory 64G --walltime 01:30:00`（每节点值；8 核 1 卡用
 `--nodes 1 --cpus 8 --dcus 1 --memory 27G`，白名单阶梯用 `--walltime 02:00:00`），
 `--command "bash <scripts>/of-wlgate.sh" --stdout <ws>/logs/std.out.%j --stderr <ws>/logs/std.err.%j`

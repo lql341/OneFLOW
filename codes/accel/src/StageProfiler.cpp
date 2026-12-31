@@ -123,6 +123,18 @@ auto & Totals()
         { "boundary_prepare_data", 0.0 },
         { "boundary_calc_face_bc", 0.0 },
         { "boundary_update_bc", 0.0 },
+        // CalcFaceBc time split by host BC family (UNsBcSolver::CalcBcRegion).
+        // The aggregate row cannot attribute a slow zone: on the 8-zone
+        // flagship four zones showed a large boundary_calc_face_bc row and
+        // four showed ~0, and the family responsible was not identifiable
+        // from the single row.
+        { "boundary_face_bc_farfield", 0.0 },
+        { "boundary_face_bc_wall", 0.0 },
+        { "boundary_face_bc_symmetry", 0.0 },
+        { "boundary_face_bc_outflow", 0.0 },
+        { "boundary_face_bc_inflow", 0.0 },
+        { "boundary_face_bc_interface", 0.0 },
+        { "boundary_face_bc_other", 0.0 },
         { "gradient_download", 0.0 },
         { "gradient_kernel", 0.0 },
         { "halo_ghost_sync", 0.0 },
