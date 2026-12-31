@@ -339,6 +339,11 @@ selfcheck **128/128 逐位一致**（`LUSGS_SELFCHECK` 行在 `xb/hip.log`）；
   2026-12-31 用此法跑成 4 节点 128 核阶梯（`133387400`）：CPU 8/16/32/64/128 核 =
   2501/2009/1019/514/269 ms/步（100 步、zone=rank、manifest 全过）；**8核1卡 = 444.5 ms/步，
   交叉点 ≈ 96 核纯 CPU**；32→128 核近线性（32→64 1.98×、64→128 1.91×）。
+- **`f2-main-solver-cross-backend-residual.sh` 的 `ONEFLOW_XB_RANK_VERIFIER` 是死参数**：脚本只在
+  定义处做 `test -r`，从未调用；`verify-rank-utilization.py` 期望按 rank 分文件的 `*-<N>.tsv`，
+  而该门禁只写单个 `<tag>-stage.tsv`。「无空转」目前靠结构证据（nTZones=N、N 个 rank 绑定、zone
+  均衡、每步全局集合通信跑满 100 步且 mpirun exit 0——有空转/死 rank 会挂在集合通信上）。修好前
+  不要引用「rank verifier 已过」。
 - **`wait --wait-timeout` 上限 600 s**：超过会以 "must be between 1 and 600" 被拒并平静返回 0，
   看起来像作业结束；长作业用多轮 `wait` 循环并读 `state` 字段判终态。
 - **`jobs` 列表有滞后**：终态作业可能仍显示 active（`COMPLETED`/`NonZeroExitCode`）、刚提交的可能
