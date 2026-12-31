@@ -47,14 +47,24 @@ aero 0、device-path usable（NaN 修复保持）。**结论：第二偏差在 s
   2. 探针第一版把层数打印放在 `SweepHip` 的 schedule 构建里，正因上面的死守卫从未执行——已移到
      `UNsLusgs::Init()`（每步必经）。
 
-**下一步（顺序执行，每步一轮集群作业）**：
-1. 粘性：跑标准门禁阶梯（200 步 1 zone full-dev 三判据；8 步 8 zone 已过 = 逐位不变）→ 过则把
-   `ONEFLOW_ENABLE_UNS_HIP_VISFLUX` 加进 `HipProductionPolicy.h` 白名单 → 20/200 步 paired 测速。
-2. **LU-SGS 设备化（主构建）**：`NsLusgsSweepView` + backend 入口 + 每层 5 方程块 kernel，先显式
-   `ONEFLOW_ENABLE_UNS_HIP_LUSGS`（不进白名单）；in-place 扫 selfcheck（host 扫在副本上跑、diff dq）；
-   1 zone 8/20/200 步门禁 → 8 zone。
-3. SA 扫守卫修复（`!= 1` → `> 1`）独立切片 + 门禁（点亮一个「已完成」却从未运行的设备路径）。
-4. `calc_time_step` 在旗舰 task 路径的设备化评估（~151 ms/步）。
+**下一步（2026-12-31 下午改写；1、2、4 已完成，见下）**：
+1. ~~粘性门禁阶梯 → 白名单~~（已完成，`133286598`/`133309028`/`133319666`）。
+2. ~~LU-SGS 设备化主构建~~（已完成，见下方两段）。
+3. SA 扫守卫修复（`!= 1` → `> 1`）：**降级**。参考价值已兑现（NS 扫的 per-level launch 模式来自它）；
+   移植价值目前为零——旗舰 `TimeIntegral::Lusgs()` 任务链里**没有 SOL_TURB**，SA 方程在这条链上
+   根本不解（tasks.tsv 无 SOL_TURB），点亮它也不会影响任何生产路径。等有算例在 LU-SGS 链上解 SA 再做。
+4. ~~`calc_time_step` 设备化~~（已完成：`ONEFLOW_ENABLE_UNS_HIP_TIME_STEP_LUSGS`，480/480 逐位）。
+5. **流场更新设备化**（已完成：`ONEFLOW_ENABLE_UNS_HIP_UPDATE_LUSGS`，160/160 逐位）。
+6. ** Release 口径收口**（本页下方「重大修正」）：时间步 + 更新两条设备路径走标准阶梯（1 zone 200 步
+   full-dev → CPU 五算例 → HIP contract）后入白名单；所有对外数字改用 Release 口径。
+7. **LU-SGS 扫的 launch/staging**：每 rank 每扫 ~110 层 = 110 次 tiny launch（中位 200–390 cell/层），
+   8 rank 共卡后两扫 54 ms/步是 HIP 臂最大项；候选：持久 kernel + 设备内全局 barrier（grid 必须按
+   occupancy 定尺寸，否则死锁）或 HIP graph 一次 launch 回放整条层链（拓扑固定、参数持久）。
+   每次扫的 q/dq/rhs 上传（~5.7 MB/rank/扫）可改绑常驻 q/双向 level 缓存。
+8. 粘性阶段 host 开销 ~28 ms/步：host 温度梯度 `ut_grad`（~12 ms，可直接复用 device Green-Gauss，
+   nEqu=1 跑 tempr）、`v_upload/v_download` + `flux_assembly`（~10 ms，面通量留在设备上直接累加进 residual）。
+9. CPU 臂 zone 3 边界 straggler（296 ms/步）归因：先确认 zone 3 的 `bcRegionMap` 归属（Farfield/Wall），
+   再按 BC 类型计时；它决定 8 核 CPU 基线是 ~566 还是 ~270 ms/步。
 
 **2026-12-30 LU-SGS 设备扫首版（HEAD `932aa5ced` + 新 kernel，作业 `133276462`/`133277039`）**：
 按上面第 2 条建成——`NsLusgsSweepView`（AccelViews.h）+ `LusgsSweepLevelKernel`（HipFluxBackend.hip，
@@ -122,8 +132,16 @@ nscom.gama 刻意不转录、走 host 回退）。selfcheck **480/480 逐位一�
 全 0）；consume 门禁与改前 20 步**逐位一致**（residual 4.485883e-12 同值）；`calc_time_step`
 **151.0 → 7.8 ms/步（~19×）**，HIP 臂顶层 ~444 → **~318 ms/步**；8c/1d 比值 5.6× → **~7.8×**。
 坑：**纯输出 DeviceBuffer 也要在 launch 前 Resize**——首版漏了导致 kernel VMFault（`133401947`）。
-待入白名单（走标准阶梯后）。HIP 臂剩余结构：LU-SGS 扫 138.5 ms（44%）、update_res 122.9（39%）、
-`lusgs_update_flowfield` 42.0（13%，host）——下一个目标是 update_flowfield 设备化与扫的 staging。
+待入白名单（走标准阶梯后）。
+
+**流场更新设备化（`133409377`，显式 `ONEFLOW_ENABLE_UNS_HIP_UPDATE_LUSGS`，`UPDATE_FLOWFIELD_LUSGS`
+专用）**：`FlowFieldUpdateKernel` 按 host 运算顺序逐项转录 `NsUpdate::CalcFlowField`
+（`PrimToQ`→`+= dq`→`QToPrim`，含 host 对 `tempr` 的空操作与 `density<=0||pressure<=0` 非物理守卫：
+守卫触发时 kernel 只置 status、不回写，入口返回 false、host 走原路径做 probe/fix）。
+selfcheck **160/160 逐位一致**（20 步 × 8 rank，`differing=0、worst_rel=0`）；consume 的
+res.dat 与改前（`133404071`）**逐字节相同**；`lusgs_update_flowfield` **42.0 → 1.55 ms/步（27×）**
+（upload 1.0 / kernel 0.05 / download 0.35）。守卫：5 方程、`nBEqu==nEqu`（`PrimToQ` 的额外方程
+分支无转录）、`nTModel==1`、`chemModel==0`、单网格层；trace 开启时走 host。待入白名单。
 
 **2026-12-31 32核 vs 1卡实测（`133385503`，b14r1n13，HEAD `103226075`，20 步两臂同作业）**：
 回答"32 核对 1 卡是多少"。**集群 QOS 硬性限制 cpu:dcu ≤ 8:1**（8 核+1 卡可提交、9 核即拒——
@@ -142,7 +160,8 @@ runbook §1b 现做并过校验（`MULTIZONE_FIXTURE_PASS`，32 zone/73,434 接�
 同作业 residual fail 4.2e-12（已知 8/32 zone 第二偏差，与测量无关）、aero 0、device-path yes。
 
 **2026-12-31 CPU 强扩展阶梯（`133387400`，e05r1n11–14 四节点 128 核 16 DCU，HEAD `103226075`，
-每档 100 步、zone 数=rank 数、manifest 全过）**：8/16/32/64/128 zone 全部按 runbook §1b 现做
+每档 100 步、zone 数=rank 数、manifest 全过）**——**-O0 host 口径，绝对值已作废，见下方「重大修正」；
+只保留形状作参考**：8/16/32/64/128 zone 全部按 runbook §1b 现做
 （接口面 52,946/73,434/101,882/135,786），每 rank 恰一 zone、零空转。注意 OpenAPI 的
 `--cpus/--dcus` 是**每节点**值：4 节点 128 核 16 卡要写 `--nodes 4 --cpus 32 --dcus 4`。
 
@@ -164,6 +183,40 @@ runbook §1b 现做并过校验（`MULTIZONE_FIXTURE_PASS`，32 zone/73,434 接�
   设备争用画像与单节点测试不一致，待 D 线系统研究，暂不引申。
 - 口径：CPU 臂慢速异常仍未二分（e05 与 b13/b14 节点的 8 核 CPU 均为 ~2,500 ms/步，跨节点一致
   ⇒ 更像代码侧而非节点侧）；阶梯**内部**同节点同作业，形状与交叉点可信，绝对值对外引用仍等二分。
+
+**2026-12-31 下午重大修正：「CPU 臂慢速异常」= 工作区构建的 host 代码没有 -O。上面整张阶梯表
+与所有 CPU/GPU 比值作废（只能作为 -O0 口径的历史记录引用）。**
+根因：`build-accel.sh` 从不传 `CMAKE_BUILD_TYPE`，CMake 对 host 代码不加任何 `-O`（GCC -O0），
+只有 HIP flags 被 `OneFLOWAccelSDK.cmake` 补了 `-O3`（`evidence/gate/133404071/configure.log`：
+`CMAKE_CXX_FLAGS = -fopenacc -foffload=disable`、无 RELEASE flags）。CI 脚本都传
+`-DCMAKE_BUILD_TYPE=Release`，工作区流程把它丢了。已修：`build-accel.sh --build-type`（新选项）、
+`OneFLOWAccelSDK.cmake` 无论构建类型都加 `-fno-fast-math -ffp-contract=off`（原来只在无构建类型时
+连带加，一旦设 Release 就会丢掉这两个设备 FP 安全 flag）。**数值等价证据**（`133410653`/`133411999`）：
+Release 下两臂 res.dat 与 -O0 构建**逐字节相同**；LUSGS 320/320、TIMESTEP 480/480、UPDATE 160/160、
+粘性全 PASS，`worst_rel=0`。经验已写入 `DEVELOPMENT_PRINCIPLES.md` §9。
+- **Release 口径 8 zone / 8 rank（20 步，`133411999`，HIP 臂消费时间步+更新两条设备路径）**：
+  HIP 臂顶层 ~139 ms/步（update_residuals 40.5、LU-SGS 两扫 54.4、接口等待 18.0、时间步 6.4、
+  post 5.6、更新 2.1、边界 1.7），墙钟 2.23 s；CPU 8 核 ~566 ms/步、墙钟 11.47 s ⇒ **~4.1×/步、
+  5.1× 墙钟**（100 步复测 `133413563`：墙钟 55.49 vs 10.83 s，~5.1×）。
+- **CPU 臂的真 straggler**（per-rank stage 表，`ONEFLOW_XB_STAGE_PER_RANK=1`）：rank 3 的
+  `boundary_calc_face_bc` **296 ms/步**（其它 7 个 zone 0.4 ms/步，边界面数相近），其余 rank 在
+  `interface_host_mpi` 等 ~300 ms/步。均衡计算 ~265 ms/步 ⇒ 没有 straggler 时 8 核 CPU ≈ 270 ms/步，
+  对 HIP 臂 ~2–2.5×。straggler 的 BC 类型/分区归属**未查**（HIP 臂边界在设备上、1.7 ms/步，不受影响）。
+- **Release 口径阶梯（`133413563`，4 节点 128 核 16 DCU，`of-cpuscale.sh OF_BUILD_TYPE=Release`，
+  HIP 臂开了时间步+更新设备路径）**：g8 见上；g16 墙钟 CPU 33.5 s vs HIP(16 rank/1 卡) 81.49 s；
+  g32/64/128 本页写就时仍在跑——**结果读 `logs/std.out.133413563` 与
+  `evidence/gate/133413563/g<N>/xb/{cpu,hip}-stage.tsv`**（merged = max over ranks），拿到后把表补在这里。
+
+  | 核数 | CPU 墙钟 s/100 步 | CPU 墙钟 ms/步 | CPU 边界 straggler ms/步 | CPU 接口等待 ms/步 | HIP 墙钟 s/100 步 | HIP ms/步 |
+  |---:|---:|---:|---:|---:|---:|---:|
+  | 8 | 55.49 | ~540 | 284 | 294 | 10.83（8 rank/1 卡） | ~85–105 |
+  | 16 | 33.50 | ~315 | 146 | 139 | 81.49（16 rank/1 卡，共卡退化） | ~790 |
+  | 32 / 64 / 128 | 待补 | | | | 待补 | |
+
+  墙钟含初始化（CPU ~2 s、HIP ~2 s），按 (墙钟−init)/100 估：g8 CPU ≈ 535 ms/步、HIP ≈ 85 ms/步。
+  **8 核 CPU 对 8 rank/1 卡 ≈ 5–6×（含 straggler）；去掉 straggler ≈ 2.5×。** g16 显示 straggler
+  的边界开销随分区减半（146），而 `update_residuals` 每 rank 只从 140 降到 124（cell 减半、每 cell
+  成本翻倍）——8→16 的次线性来自 host 残差阶段的节点内资源争用，不是 MPI。
 
 **第二偏差邻域二分（降级为后续，原设计保留）**：把 TRACE_QSUM 的 owned-cell 校验和推广到 `TRACE_RHS`
 的 `AFTER_INV`/`AFTER_VIS` 点与梯度场，按内部 / 接口邻接 owned / 边界邻接 owned 分别归约，8 步 trace 比两臂
@@ -422,6 +475,14 @@ sha256）→ 作业内 `of-sync-src.sh` 解包 → `build-accel.sh --configure-o
   （1 zone 200 步：residual 2.2e-20 pass、LU-SGS ~2.9×、粘性 ~6.8×、HIP/CPU 臂墙钟 ~3.7×）；
   `evidence/cpu-regression/133309028`（五算例 normal/strict 5/5+5/5）；HIP contract
   `133319666`（preflight/config/build/test 全 0，从新鲜解包目录运行）。
+- **B.5 流场更新设备化 + 构建口径修正（2026-12-31 下午）**：`evidence/gate/133409377`（-O0 host：
+  UPDATE_SELFCHECK 160/160 逐位、consume res.dat 与 `133404071` 逐字节相同、42.0→1.55 ms/步；
+  `build-flags.txt` 此时还没有，configure.log 可见无 -O）；`evidence/gate/133410653`（首个 Release：
+  `build-flags.txt` 有 `CMAKE_CXX_FLAGS_RELEASE=-O3 -DNDEBUG`，两臂 res.dat 与 -O0 逐字节相同，
+  CPU 8 核 update_residuals 1583→131 ms/步；注意该作业 consume 模式误带了 LUSGS/粘性 selfcheck，
+  HIP 臂扫/粘性数字不可用）；`evidence/gate/133411999`（Release + 时间步/更新设备路径消费，
+  selfcheck 模式四项全 0；per-rank stage 表；HIP ~139 ms/步 vs CPU ~566）；`evidence/gate/133413563`
+  （Release 口径 CPU 强扩展阶梯 8/16/32/64/128，每档 100 步，`g<N>/xb/`）。
 - **混合路径反例（勿当基线）**：`evidence/gate/128983927-b41sym`，只设 batch allow，`gradient_kernel=0`
 - **SA 全链路**：`128693499-saport`（首版，b13r2n04）、`128694886-saport`（去无用上传后，b13r3n03）
 - 早期粘性：`xb-*` 历史作业（§5 早期记录已随 2026-11-28 文档收口删除，见下方历史快照链接）；H1/H2 与网格阶梯同理
@@ -436,6 +497,14 @@ sha256）→ 作业内 `of-sync-src.sh` 解包 → `build-accel.sh --configure-o
 约定，仓库里不写账号与绝对路径。
 B.5 性能线新增 `of-perfprobe.sh`（同流程，8 步两臂 + `OF_VIS_MODE=selfcheck|consume` 控制 HIP 臂
 `ONEFLOW_ENABLE_UNS_HIP_VISFLUX`/selfcheck，产出层 census、SELFCHECK 摘要、两臂 stage.tsv 摘录）。
+**2026-12-31 起的两个通用探针**（集群侧 `scripts/`，不入库）：`of-updprobe.sh`（一次构建 + selfcheck/
+consume 两次 8 zone 门禁；`OF_BUILD_TYPE=Release` **必设**、`OF_SNAPSHOT`、`OF_STEPS`、`OF_MODES`、
+`OF_HIP_ENVS_BOTH`/`OF_HIP_ENVS_CHECK`（HIP 臂全程/仅 selfcheck 模式的 `KEY=VALUE;...`）、
+`OF_STAGE_PER_RANK=1`；产出 `build-flags.txt`、`xb-<mode>/`、per-rank stage 表）；
+`of-cpuscale.sh`（4 节点阶梯，`OF_BUILD_TYPE=Release` 默认、`OF_HIP_ENVS_BOTH`、`OF_STAGE_PER_RANK=1`，
+汇总已含 `interface_host_mpi`/post 并打印两臂墙钟）。提交模板：
+`--nodes N --cpus 32 --dcus 4 --memory 64G --walltime 01:30:00`（每节点值；8 核 1 卡用
+`--nodes 1 --cpus 8 --dcus 1 --memory 27G`），`--command $'#!/bin/bash\nOF_SNAPSHOT=<tgz> ... bash <scripts>/of-updprobe.sh'`。
 
 ```bash
 SKILL=~/.agents/skills/scnet-hpc/scripts/scnet.py

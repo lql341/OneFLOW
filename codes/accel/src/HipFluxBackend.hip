@@ -4179,6 +4179,161 @@ void HipFluxBackend::CalcTimeStepSpectrum(
     storage.timeStep.CopyToHost( view.timeStep, cellCount );
 }
 
+// ---------------------------------------------------------------------------
+// NS flow-field update after the LU-SGS sweeps (B.5, UPDATE_FLOWFIELD_LUSGS).
+//
+// Term-for-term transcription of the host per-cell walk, in the host's own
+// operation order so the result agrees bit for bit:
+//   UNsUpdate::PrepareData               prim = q[cell], dq = dq[cell],
+//                                        gama = gama[cell]
+//   NsUpdate::CalcFlowField              q0 = PrimToQ( prim, gama );
+//                                        q  = q0 + dq;
+//                                        QToPrim( q, gama, prim, t )
+//   NsInvFlux.cpp IdealGasPrimToConservative
+//   NsInvFlux.cpp IdealGasConservativeToPrim
+//   UNsUpdate::UpdateFlowFieldValue      q[cell] = prim   (tempr is a no-op:
+//                                        QToPrim never writes its temp)
+// The non-physical guard is the host `density <= 0 || pressure <= 0` test,
+// blind to NaN in exactly the same way.  A tripped cell is not written: the
+// kernel flags the status word, the entry skips the download, and the caller
+// reruns the host walk (probe report, WeekSolutionFix/SolutionFix,
+// ONEFLOW_FAIL_ON_NONPHYSICAL) on the untouched host state.
+// ---------------------------------------------------------------------------
+__global__ void FlowFieldUpdateKernel(
+    Real * q,                   // 5 planes, stride totalCells, in/out
+    const Real * dq,            // 5 planes, stride nCells
+    const Real * gamma,         // stride totalCells
+    int nCells,
+    int totalCells,
+    int * status )
+{
+    const int cell = blockIdx.x * blockDim.x + threadIdx.x;
+    if ( cell >= nCells ) return;
+
+    Real prim[ 5 ];
+    for ( int eq = 0; eq < 5; ++ eq )
+        prim[ eq ] = q[ eq * totalCells + cell ];
+    const Real gama = gamma[ cell ];
+
+    // IdealGasPrimToConservative.
+    const Real speedSquared =
+        prim[ 1 ] * prim[ 1 ] + prim[ 2 ] * prim[ 2 ] + prim[ 3 ] * prim[ 3 ];
+    const Real em =
+        ( prim[ 4 ] / prim[ 0 ] ) / ( gama - 1.0 ) + 0.5 * speedSquared;
+    Real cons[ 5 ];
+    cons[ 0 ] = prim[ 0 ];
+    cons[ 1 ] = prim[ 0 ] * prim[ 1 ];
+    cons[ 2 ] = prim[ 0 ] * prim[ 2 ];
+    cons[ 3 ] = prim[ 0 ] * prim[ 3 ];
+    cons[ 4 ] = prim[ 0 ] * em;
+
+    // NsUpdate::CalcFlowField: q[ iEqu ] = q0[ iEqu ] + dq[ iEqu ].
+    for ( int eq = 0; eq < 5; ++ eq )
+        cons[ eq ] += dq[ eq * nCells + cell ];
+
+    // IdealGasConservativeToPrim.  ABS is the HXMath form ( a < 0 ? -a : a ),
+    // which keeps -0.0 negative like the host.
+    const Real density = ( cons[ 0 ] < 0.0 ) ? -cons[ 0 ] : cons[ 0 ];
+    const Real rd = 1.0 / density;
+    const Real u = cons[ 1 ] * rd;
+    const Real v = cons[ 2 ] * rd;
+    const Real w = cons[ 3 ] * rd;
+    const Real speedSquaredQ = u * u + v * v + w * w;
+    const Real reint = cons[ 4 ] - 0.5 * density * speedSquaredQ;
+    const Real pressure = ( gama - 1.0 ) * reint;
+
+    if ( density <= 0.0 || pressure <= 0.0 )
+    {
+        atomicExch( status, 1 );
+        return;
+    }
+
+    q[ 0 * totalCells + cell ] = density;
+    q[ 1 * totalCells + cell ] = u;
+    q[ 2 * totalCells + cell ] = v;
+    q[ 3 * totalCells + cell ] = w;
+    q[ 4 * totalCells + cell ] = pressure;
+}
+
+bool HipFluxBackend::UpdateFlowFieldFromDq(
+    const NsFlowFieldUpdateView & view )
+{
+    ValidateNsFlowFieldUpdateView( view );
+
+    FlowFieldUpdateStorage & storage = flowFieldUpdateStorage_;
+    const int nCells = view.nCells;
+    const int totalCells = nCells + view.nGhostCells;
+    const std::size_t cellCount = static_cast< std::size_t >( nCells );
+    const std::size_t totalCellCount =
+        static_cast< std::size_t >( totalCells );
+
+    AccelBackend & backend = AccelRuntime::Instance().Backend();
+
+    // Every buffer is written by a copy or an explicit Resize before the
+    // launch: a kernel store through a never-allocated DeviceBuffer is a
+    // VMFault (job 133401947), not a silent no-op.
+    storage.q.Resize( 5 * totalCellCount );
+    storage.dq.Resize( 5 * cellCount );
+    storage.gamma.Resize( totalCellCount );
+    storage.status.Resize( 1 );
+
+    {
+        ScopedStageTimer timer( "lusgs_update_upload" );
+        for ( int equation = 0; equation < 5; ++ equation )
+        {
+            backend.Copy(
+                storage.q.Data() + equation * totalCellCount,
+                view.q[ equation ], totalCells * sizeof( Real ),
+                AccelCopyKind::HostToDevice );
+            backend.Copy(
+                storage.dq.Data() + equation * cellCount,
+                view.dq[ equation ], nCells * sizeof( Real ),
+                AccelCopyKind::HostToDevice );
+        }
+        backend.Copy(
+            storage.gamma.Data(), view.gamma, totalCells * sizeof( Real ),
+            AccelCopyKind::HostToDevice );
+        int zero = 0;
+        storage.status.CopyFromHost( & zero, 1 );
+    }
+
+    const int blockSize = 256;
+    {
+        ScopedStageTimer timer( "lusgs_update_kernel" );
+        hipLaunchKernelGGL(
+            FlowFieldUpdateKernel,
+            dim3( ( nCells + blockSize - 1 ) / blockSize ),
+            dim3( blockSize ), 0, 0,
+            storage.q.Data(), storage.dq.Data(), storage.gamma.Data(),
+            nCells, totalCells, storage.status.Data() );
+        CheckHip( hipGetLastError(), "NS flow-field update kernel launch" );
+        CheckHip( hipDeviceSynchronize(), "NS flow-field update kernel" );
+    }
+
+    int status = 0;
+    storage.status.CopyToHost( & status, 1 );
+    if ( status != 0 )
+    {
+        // Host state untouched; the caller's host walk owns the fix.
+        return false;
+    }
+
+    {
+        ScopedStageTimer timer( "lusgs_update_download" );
+        for ( int equation = 0; equation < 5; ++ equation )
+        {
+            backend.Copy(
+                view.q[ equation ],
+                storage.q.Data() + equation * totalCellCount,
+                nCells * sizeof( Real ), AccelCopyKind::DeviceToHost );
+        }
+    }
+    storage.cachedKey = view.cacheKey;
+    storage.cachedCells = nCells;
+    storage.cachedGhostCells = view.nGhostCells;
+    return true;
+}
+
 void HipFluxBackend::CalcLocalInviscidTimeStep(
     const CellTimeStepView & view )
 {

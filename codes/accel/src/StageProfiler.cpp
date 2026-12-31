@@ -184,6 +184,10 @@ auto & Totals()
         { "v_download", 0.0 },
         { "r_prep", 0.0 },
         { "fused_scale", 0.0 },
+        // LU-SGS flow-field update device entry (ONEFLOW_ENABLE_UNS_HIP_UPDATE_LUSGS).
+        { "lusgs_update_upload", 0.0 },
+        { "lusgs_update_kernel", 0.0 },
+        { "lusgs_update_download", 0.0 },
     };
     return totals;
 }

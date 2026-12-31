@@ -1862,4 +1862,66 @@ inline void ValidateTimeStepSpectrumView( const TimeStepSpectrumView & view )
     }
 }
 
+// ---------------------------------------------------------------------------
+// NS flow-field update after the LU-SGS sweeps (B.5, UPDATE_FLOWFIELD_LUSGS).
+// One thread per owned cell transcribes NsUpdate::CalcFlowField:
+//   q0    = PrimToQ( q_old, gamma )   (IdealGasPrimToConservative)
+//   q     = q0 + dq                   (NsUpdate::CalcFlowField)
+//   q_new = QToPrim( q, gamma )       (IdealGasConservativeToPrim)
+// The host QToPrim never writes its temperature argument, so tempr is left
+// unchanged by this stage and the device entry does not touch it either.  A
+// cell whose density or pressure is <= 0 - the host's non-physical guard,
+// which is blind to NaN exactly like the host `<= 0` test - flags the status
+// word and is left untouched; the entry then returns false WITHOUT downloading,
+// so the caller runs the unchanged host walk, with its probe and fix
+// semantics, on the pristine host state.
+// ---------------------------------------------------------------------------
+struct NsFlowFieldUpdateView
+{
+    int nCells = 0;
+    int nGhostCells = 0;
+    int nEquations = 5;
+
+    // Primitive planes, ghost-spanning (equation-major, owned cells rewritten
+    // in place and downloaded; ghosts are uploaded for layout only).
+    Real * q[ 5 ] = {};
+    // Delta planes, owned cells read.
+    const Real * dq[ 5 ] = {};
+    // Per-cell gamma plane (the host reads unsf.gama per cell).
+    const Real * gamma = nullptr;
+
+    const void * cacheKey = nullptr;
+};
+
+inline void ValidateNsFlowFieldUpdateView( const NsFlowFieldUpdateView & view )
+{
+    const char * missing = nullptr;
+    if ( view.nCells <= 0 ) missing = "nCells";
+    else if ( view.nGhostCells < 0 ) missing = "nGhostCells";
+    else if ( view.nEquations != 5 ) missing = "nEquations";
+    else if ( view.gamma == nullptr ) missing = "gama";
+    else
+    {
+        for ( int equation = 0; equation < 5; ++ equation )
+        {
+            if ( view.q[ equation ] == nullptr )
+            {
+                missing = "q";
+                break;
+            }
+            if ( view.dq[ equation ] == nullptr )
+            {
+                missing = "dq";
+                break;
+            }
+        }
+    }
+    if ( missing != nullptr )
+    {
+        throw std::invalid_argument(
+            std::string( "invalid NS flow-field update view: missing " )
+            + missing );
+    }
+}
+
 EndNameSpace

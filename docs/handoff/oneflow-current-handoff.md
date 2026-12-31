@@ -210,6 +210,28 @@ selfcheck **128/128 逐位一致**（`LUSGS_SELFCHECK` 行在 `xb/hip.log`）；
 **逐位不变**；扫 780.7→200.7 ms/步（**~3.9× 保守下限**，staging/launch/sync 未优化）。
 构建教训见 §5（GCC 16 的前向声明 unique_ptr 坑）。
 
+**2026-12-31 下午（B.5 续，`d06a67a5f` 构建口径修正 + 随后的流场更新设备化提交）——两件事**：
+1. **流场更新设备化**（`ONEFLOW_ENABLE_UNS_HIP_UPDATE_LUSGS`，显式、未白名单）：`FlowFieldUpdateKernel`
+   逐项转录 `NsUpdate::CalcFlowField`；selfcheck 160/160 逐位一致（`133409377`），consume 的 res.dat
+   与改前逐字节相同；`lusgs_update_flowfield` 42.0→1.55 ms/步。时间步/更新两条设备路径在 Release
+   host 构建下与 LUSGS/粘性 selfcheck 一并复验：LUSGS 320/320、TIMESTEP 480/480、UPDATE 160/160、
+   粘性全 PASS，`worst_rel=0`（`133411999`）。
+2. **「CPU 臂慢速异常」根因 = 工作区构建的 host 代码没有 -O**（见 §5「构建与测量口径」）。
+   `-DCMAKE_BUILD_TYPE=Release` 后两臂 res.dat 与 -O0 构建**逐字节相同**，CPU 8 核 host 阶段快
+   ~11×（`133410653`/`133411999`）。**此前所有 CPU 基线与 CPU/GPU 比值（8/16/32/64/128 核阶梯、
+   8核1卡 5.6×、交叉点 96 核、32核 vs 1卡）全部作废**，只能引用 Release 口径的新数字。
+   Release 口径 8 zone/8 rank、20 步（`133411999`，max-over-ranks）：HIP 臂 **~139 ms/步**
+   （update_residuals 40.5、LU-SGS 两扫 54.4、接口等待 18.0、时间步 6.4、post 5.6、更新 2.1、边界 1.7），
+   墙钟 2.23 s；CPU 8 核 **~566 ms/步**（均衡计算 ~265 + **单 zone 边界阶段 296 ms/步的 straggler**，
+   其余 7 rank 在 `interface_host_mpi` 等待），墙钟 11.47 s ⇒ **~4.1×/步、5.1× 墙钟**；若 CPU 臂
+   没有 straggler 则约 2×。straggler 是 rank 3（zone 3）`boundary_calc_face_bc` 296 ms/步
+   （其它 zone 0.4 ms/步，同 ~6.5k 边界面）——BC 类型/分区归属待查，HIP 臂边界在设备上不受影响。
+
+**下一步（B.5，顺序）**：① 用 Release 口径重跑 CPU 强扩展阶梯（`of-cpuscale.sh OF_BUILD_TYPE=Release`）
+并重写 Living TODO 的阶梯表；② 时间步 + 更新两条设备路径走标准阶梯入白名单；③ LU-SGS 扫的 staging
+（每次上/下扫上传 q/dq/rhs ≈31 MB/步、每层一次 launch + 设备级 sync）；④ 粘性阶段的 host 温度梯度
+`ut_grad`（~12 ms/步，可直接复用 device Green-Gauss）；⑤ CPU 臂 zone 3 边界 straggler 的归因。
+
 ## 5. 已知坑与设计约束（只加有长期价值的）
 
 ### Device 路径与数值
@@ -255,6 +277,20 @@ selfcheck **128/128 逐位一致**（`LUSGS_SELFCHECK` 行在 `xb/hip.log`）；
   两臂同作业比较不受影响，但不要跨合并线直接对比残差数字。
 
 ### 测量与工具链
+- **工作区构建的 host 代码曾经没有 -O（2026-12-31 根因）**：`build-accel.sh` 不传
+  `CMAKE_BUILD_TYPE`，CMake 对 host 代码不加任何 `-O`（GCC 默认 -O0），只有 HIP flags 被
+  `OneFLOWAccelSDK.cmake` 补了 `-O3`。两臂 host 阶段因此慢 ~11×，被当成「CPU 慢速异常」追了两天。
+  **规则**：configure 必须带 `--build-type Release`（`of-updprobe.sh`/`of-cpuscale.sh` 的
+  `OF_BUILD_TYPE=Release`），引用任何时间前先看证据里的 `build-flags.txt`
+  （`CMAKE_CXX_FLAGS_RELEASE=-O3 -DNDEBUG`）；Release 与 -O0 的 res.dat 两臂逐字节相同、
+  设备 selfchecks 全 0，数值上可互换。`OneFLOWAccelSDK.cmake` 现在无论构建类型都加
+  `-fno-fast-math -ffp-contract=off`，只把优化级别交给构建类型。
+- **门禁的 per-rank stage 表**：默认 `<tag>-stage.tsv` 是最后一个 flush 的 rank 覆写的；
+  `ONEFLOW_XB_STAGE_PER_RANK=1` 写 `<tag>-stage-<rank>.tsv` 并合并为 max-over-ranks。
+  CPU 臂 8 zone 的 `interface_host_mpi` 300 ms/步只有 7 个 rank 付、rank 3 为 0——是
+  straggler 等待而非通信慢；看到「MPI 很慢」先看 per-rank 表再下结论。
+- **cross-backend 的 `rel=|d|/max(1,|a|,|b|)`**：残差 ~1e-6 量级时分母是 1，所谓 1e-12
+  门禁其实是绝对差 1e-12（≈1e-6 相对）；res.dat 里两臂 step 20 的相对差 ~3e-9 是同一件事。
 - **每步残差/气动力输出毁掉多卡测量**：`nResSave=nForceSave=1` 时 `DumpFile()` 每步
   open/append/close，256 rank 时 `DUMP_RESIDUAL` 37.2 ms/步占 93%，随 rank 数增长。
   基准必须用 `prep-case.sh`（把三个 `*Save` 设 100000）。`sed` 改参数用 `[[:space:]]+` 并 grep 确认。

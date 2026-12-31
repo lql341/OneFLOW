@@ -78,8 +78,8 @@ source and tests. A plan describes intent, not proof that a feature or test exis
   oracle's 8-zone residual differs from the 2026-11-29 run at ~1e-10 relative (geometry/CMake from
   master). Within-job two-arm gates are unaffected; do not compare residual digits across the merge.
 - **Performance caliber**: the 1-zone `2.42×` is 1 core vs 1 DCU and is **not comparable** with the
-  18.5× inviscid 8:1 figure. LU-SGS is the largest HIP-side stage (~53%) and remains host code;
-  the device-port decision is tracked as `B.5.1` in the Living TODO (old `B.4.4` was a numbering
+  18.5× inviscid 8:1 figure. LU-SGS was the largest HIP-side stage (~53%) as host code; its
+  device port is `B.5.1` in the Living TODO (done 2026-12-30; old `B.4.4` was a numbering
   error — `B.4.x` means SA turbulence in the phase plan).
 - **Verification principle (hard rule)**: numerical/backend claims are validated **only on the
   Kunshan DCU cluster** via the `scnet-hpc` skill, never by local CPU builds. The local checkout
@@ -105,13 +105,33 @@ source and tests. A plan describes intent, not proof that a feature or test exis
   the real sweep count is `SweepState::nSweeps`), and `calc_time_step` still runs on the host
   task path (~151 ms/step). `codes/uns/include/SweepLevelSchedule.h` now holds the shared
   CSR + levelization used by the census and the upcoming NS device sweep.
-- **Next action (performance mainline, in order)**: (1) run the standard gate ladder for the
-  two device paths now proven bitwise on 8 zones (LU-SGS sweep and viscous flux): 200-step
-  1-zone full-dev three-criteria, CPU five-case suite, HIP contract test; (2) whitelist
-  `ONEFLOW_ENABLE_UNS_HIP_LUSGS` and `ONEFLOW_ENABLE_UNS_HIP_VISFLUX` in
-  `HipProductionPolicy.h`; (3) optimize the sweep staging/launch path (persistent buffers,
-  no per-direction level re-upload) and rerun the paired 1-zone/8-zone performance calibers;
-  (4) the SA sweep guard fix (`!= 1` -> `> 1`) and the host `calc_time_step` stay queued.
+- **2026-12-31 afternoon (B.5 continued)**: (a) `calc_time_step` device port
+  (`ONEFLOW_ENABLE_UNS_HIP_TIME_STEP_LUSGS`, 480/480 bitwise, 151 -> 7.8 ms/step at the
+  unoptimized host build) and (b) the LU-SGS flow-field update device port
+  (`ONEFLOW_ENABLE_UNS_HIP_UPDATE_LUSGS`, `FlowFieldUpdateKernel` transcribing
+  `NsUpdate::CalcFlowField`; 160/160 bitwise, res.dat byte-identical when consumed,
+  42 -> 1.55 ms/step). Both stay explicit opt-ins until the standard ladder passes.
+  (c) **Root cause of the "slow CPU arm": the workspace build compiled all host code
+  without `-O`** (`build-accel.sh` never set `CMAKE_BUILD_TYPE`; only the HIP flags carried
+  `-O3`). With `--build-type Release` (new option) both arms' res.dat are byte-identical
+  to the -O0 build and every device selfcheck stays at `worst_rel=0`, while the CPU 8-core
+  host stages run ~11x faster. **Every CPU baseline and CPU/GPU ratio quoted before this
+  date (8-core 2501 ms/step, the 8/16/32/64/128-core ladder, the 96-core crossover,
+  5.6x for 8 cores vs 1 DCU) is void.** Release-basis 8-zone/8-rank numbers (jobs
+  `133411999`, `133413563`): HIP ~139 ms/step (wall 10.8 s / 100 steps) vs CPU 8 cores
+  ~566 ms/step (wall 55.5 s), ~4-5x; the CPU arm carries a 296 ms/step straggler in one
+  zone's host boundary stage (the other seven ranks wait in `interface_host_mpi`), so the
+  balanced ratio is ~2-2.5x. The Release ladder for 32/64/128 cores was still running in
+  job `133413563` when this was written; read its stdout/evidence before quoting.
+- **Next action (performance mainline, in order)**: (1) finish the Release-basis CPU
+  ladder (`133413563`) and rewrite the Living TODO table; (2) run the standard ladder for the
+  time-step and update device paths and whitelist them; (3) cut the LU-SGS launch/staging
+  cost (~110 tiny level launches per sweep per rank; persistent kernel with a device-side
+  global barrier or a HIP graph replay are the candidates) and the viscous stage's host
+  overhead (host temperature gradient ~12 ms/step, flux download/assembly ~10 ms/step);
+  (4) attribute the CPU-arm boundary straggler (zone 3, `boundary_calc_face_bc` 296 ms/step).
+  The SA sweep guard fix is deferred: the LU-SGS task chain has no `SOL_TURB`, so the SA
+  device sweep has no production consumer.
 - **NS LU-SGS device sweep (2026-12-30, jobs `133276462`/`133277039`)**: built per the plan
   above — `NsLusgsSweepView` + `LusgsSweepLevelKernel` (term-for-term host transcription) +
   `HipFluxBackend::CalcLusgsSweep` + `UNsLusgs::SweepHip` behind the explicit
@@ -134,9 +154,9 @@ source and tests. A plan describes intent, not proof that a feature or test exis
   suite passed normal 5/5 and strict 5/5 (`133309028`), and the HIP contract test passed
   (`133319666`, run from a fresh tarball extraction). Two new open items: the 1-zone CPU
   arm ran ~4.4x slower than the 2026-11-29 baseline (~31.5 vs 7.2 s/step, consistent
-  per-cell on the 8-zone arm too) — suspect the 2026-12-28 merge's host flags/geometry or
-  node class, must be bisected before quoting any end-to-end ratio (the stage-level
-  2.9x/6.8x are same-job and solid); and the ParaStor sync swap leaves freshly-moved
+  per-cell on the 8-zone arm too) — resolved 2026-12-31 as the unoptimized host build
+  (see the afternoon bullet above; the stage-level 2.9x/6.8x are same-job and solid); and
+  the ParaStor sync swap leaves freshly-moved
   files intermittently ENOENT on some compute nodes (workaround: run directly-executed
   scripts from a fresh extraction, or keep all work in the sync job).
 - **32-core vs 1-DCU measured (2026-12-31, job `133385503`)**: the cluster QOS enforces

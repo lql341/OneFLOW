@@ -32,6 +32,16 @@ public:
     ~UNsUpdate();
 public:
     void UpdateFlowField( int solverType ) override;
+    // The unchanged per-cell host walk (PrepareData / CalcFlowField /
+    // UpdateFlowFieldValue).  Shared by the host fallback and the device
+    // update selfcheck, which reruns it on the same inputs.
+    void HostFlowFieldUpdateLoop();
+    // B.5: LU-SGS flow-field update on the device (explicit opt-in
+    // ONEFLOW_ENABLE_UNS_HIP_UPDATE_LUSGS).  Returns false when the request
+    // is unsupported or a cell tripped the non-physical guard; the caller
+    // then runs the host fallback.  In selfcheck mode the host rerun's result
+    // stays the consumed one.
+    bool UpdateFlowFieldHip();
     void DumpProbeInfo() override;
     void SolutionFix() override;
     void PrepareData();

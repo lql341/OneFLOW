@@ -40,6 +40,10 @@ License
 #include "DataBase.h"
 #include "FieldWrap.h"
 #include "UnsGrid.h"
+#include "Task.h"
+#include "TaskState.h"
+#include "CmxTaskNames.h"
+#include "SolverState.h"
 #ifdef ONEFLOW_ENABLE_HIP
 #include "HipFluxBackend.h"
 #endif
@@ -53,6 +57,7 @@ License
 #include <iomanip>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 
 BeginNameSpace( ONEFLOW )
@@ -519,6 +524,101 @@ bool UseDeviceAuthoritativeHipState()
         && ctrl.startStrategy != 2;
 }
 
+// B.5: LU-SGS flow-field update on the device (UPDATE_FLOWFIELD_LUSGS).
+// Explicit opt-in: the feature is NOT in the HipProductionPolicy whitelist
+// until the selfcheck and the gate ladder pass, so unset still means the
+// unchanged host walk.
+bool HipFlowFieldUpdateRequested()
+{
+    return HipProductionFeatureEnabled( "ONEFLOW_ENABLE_UNS_HIP_UPDATE_LUSGS" );
+}
+
+bool HipFlowFieldUpdateSupported()
+{
+#ifndef ONEFLOW_ENABLE_HIP
+    return false;
+#else
+    AccelRuntime & runtime = AccelRuntime::Instance();
+    if ( ! ( runtime.IsInitialized()
+             && runtime.Backend().Kind() == AccelBackendKind::HIP ) )
+    {
+        return false;
+    }
+    // Five-equation ideal gas with a single temperature field only.  The
+    // extra-equation branch of PrimToQ (nBEqu < nEqu) has no transcription,
+    // and the kernel keeps the host no-op on tempr (QToPrim never writes its
+    // temperature argument) which a wider nTModel would turn into a real
+    // update.
+    return SolverState::solverType == NS_SOLVER
+        && GridState::gridLevel == 0
+        && GridState::nGrids == 1
+        && nscom.nEqu == 5
+        && nscom.nTEqu == 5
+        && nscom.nBEqu == 5
+        && nscom.chemModel == 0
+        && nscom.nTModel == 1
+        && ug.nCells > 0
+        && ug.nTCell >= ug.nCells
+        && unsf.q != nullptr
+        && unsf.dq != nullptr
+        && unsf.gama != nullptr
+        && unsf.q->GetNEqu() >= 5
+        && unsf.dq->GetNEqu() >= 5
+        && unsf.gama->GetNEqu() >= 1;
+#endif
+}
+
+// In-place comparison of the device q planes against a rerun of the unchanged
+// host walk on the same inputs (ONEFLOW_UPDATE_SELFCHECK=1).  The host result
+// stays the consumed one, mirroring the sweep and viscous selfchecks.  Both
+// absolute and relative worst cases are reported; `differing` counts every
+// cell/equation pair whose bit patterns differ beyond a 1e-12 relative gap.
+void ReportFlowFieldUpdateSelfCheck(
+    const std::vector< RealField > & deviceQ,
+    const MRField * hostQ,
+    int nCells )
+{
+    long differing = 0;
+    Real worstAbs = 0.0;
+    Real worstRel = 0.0;
+    int worstCell = -1;
+    int worstEquation = -1;
+    for ( int equation = 0; equation < 5; ++ equation )
+    {
+        const auto & host = ( * hostQ )[ equation ];
+        for ( int cId = 0; cId < nCells; ++ cId )
+        {
+            const Real device = deviceQ[ equation ][ cId ];
+            const Real hostValue = host[ cId ];
+            if ( device == hostValue ) continue;
+            const Real absDiff = std::fabs( device - hostValue );
+            const Real scale =
+                std::max( std::fabs( device ), std::fabs( hostValue ) );
+            const Real relative = scale > 0.0 ? absDiff / scale : 0.0;
+            if ( relative > 1.0e-12 ) ++ differing;
+            if ( relative > worstRel )
+            {
+                worstRel = relative;
+                worstAbs = absDiff;
+                worstCell = cId;
+                worstEquation = equation;
+            }
+        }
+    }
+    std::cout << std::setprecision( 17 );
+    std::cout << "UPDATE_SELFCHECK"
+              << " step=" << Iteration::outerSteps
+              << " rank=" << Parallel::GetPid()
+              << " zid=" << ZoneState::zid
+              << " cells=" << nCells
+              << " differing=" << differing
+              << " worst_abs=" << worstAbs
+              << " worst_rel=" << worstRel
+              << " at_cell=" << worstCell
+              << " at_eq=" << worstEquation
+              << std::endl;
+}
+
 }
 
 void UNsUpdate::UpdateFlowField( int solverType )
@@ -573,6 +673,19 @@ void UNsUpdate::UpdateFlowField( int solverType )
     unsf.Init();
 
 #ifdef ONEFLOW_ENABLE_HIP
+    // B.5: the LU-SGS update on the device (explicit opt-in, LU-SGS task
+    // only).  On success the host q planes already hold the consumed result
+    // (the host rerun's, in selfcheck mode), so only the state trace remains.
+    if ( TaskState::task != nullptr
+         && TaskState::task->taskName == kUpdateFlowFieldLusgsTaskName
+         && this->UpdateFlowFieldHip() )
+    {
+        this->DumpUpdatedStateTrace();
+        return;
+    }
+#endif
+
+#ifdef ONEFLOW_ENABLE_HIP
     // This is the host fallback (UseHipDeviceStateUpdate returned false, e.g.
     // the viscous flagship).  With a device-authoritative resident state the
     // host mirror is stale by design, so refresh it BEFORE the per-cell update
@@ -596,16 +709,7 @@ void UNsUpdate::UpdateFlowField( int solverType )
         NsTraceZeroGhostCensus( "UPDATE_PRE" );
     }
 
-    for ( int cId = 0; cId < ug.nCells; ++ cId )
-    {
-        ug.cId = cId;
-
-        this->PrepareData();
-
-        this->CalcFlowField();
-
-        this->UpdateFlowFieldValue();
-    }
+    this->HostFlowFieldUpdateLoop();
 
     // Post-loop twin of the trace above: q now holds q0 + dq.  A non-finite
     // here on top of a finite dq above means the update arithmetic itself
@@ -636,6 +740,96 @@ void UNsUpdate::UpdateFlowField( int solverType )
 #endif
 
     this->DumpUpdatedStateTrace();
+}
+
+void UNsUpdate::HostFlowFieldUpdateLoop()
+{
+    for ( int cId = 0; cId < ug.nCells; ++ cId )
+    {
+        ug.cId = cId;
+
+        this->PrepareData();
+
+        this->CalcFlowField();
+
+        this->UpdateFlowFieldValue();
+    }
+}
+
+bool UNsUpdate::UpdateFlowFieldHip()
+{
+#ifdef ONEFLOW_ENABLE_HIP
+    if ( ! HipFlowFieldUpdateRequested() ) return false;
+    // The trace hooks read the per-cell host walk; keep them on the host path.
+    if ( UpdateTraceRequested() ) return false;
+    if ( ! HipFlowFieldUpdateSupported() ) return false;
+
+    // Same ordering as the host fallback: if the device owned a newer q the
+    // mirror would be refreshed before unsf.q is read (a no-op in the
+    // LU-SGS chain, where the sweeps stage from the host mirror).
+    NsRefreshHostStateMirror();
+
+    UnsGrid * grid = Zone::GetUnsGrid();
+    NsFlowFieldUpdateView view;
+    view.nCells = ug.nCells;
+    view.nGhostCells = ug.nTCell - ug.nCells;
+    view.nEquations = nscom.nEqu;
+    view.gamma = ( * unsf.gama )[ 0 ].data();
+    view.cacheKey = grid;
+    for ( int equation = 0; equation < 5; ++ equation )
+    {
+        view.q[ equation ] = ( * unsf.q )[ equation ].data();
+        view.dq[ equation ] = ( * unsf.dq )[ equation ].data();
+    }
+
+    // In-place selfcheck (ONEFLOW_UPDATE_SELFCHECK=1): snapshot q, run the
+    // device update, then restore q and rerun the unchanged host walk on the
+    // same inputs.  The host result stays the consumed one.
+    const char * selfCheckEnv = std::getenv( "ONEFLOW_UPDATE_SELFCHECK" );
+    const bool selfCheck = selfCheckEnv != nullptr && selfCheckEnv[ 0 ] != '0';
+    std::vector< RealField > preQ;
+    if ( selfCheck )
+    {
+        preQ.resize( 5 );
+        for ( int equation = 0; equation < 5; ++ equation )
+        {
+            preQ[ equation ] = ( * unsf.q )[ equation ];
+        }
+    }
+
+    if ( ! HipFluxBackend::Shared().UpdateFlowFieldFromDq( view ) )
+    {
+        // A cell tripped the non-physical guard: the host state is untouched,
+        // so the host walk owns the probe report, the fix and the
+        // ONEFLOW_FAIL_ON_NONPHYSICAL abort with unchanged semantics.
+        return false;
+    }
+
+    std::vector< RealField > deviceQ;
+    if ( selfCheck )
+    {
+        deviceQ.resize( 5 );
+        for ( int equation = 0; equation < 5; ++ equation )
+        {
+            deviceQ[ equation ] = ( * unsf.q )[ equation ];
+            ( * unsf.q )[ equation ] = preQ[ equation ];
+        }
+    }
+
+    // The host q mirror changed (device result downloaded, or the host rerun
+    // below); publish so the next device consumer re-uploads instead of
+    // reusing the stale resident state.
+    HipFluxBackend::Shared().NotifyHostFieldStateModified( grid );
+
+    if ( selfCheck )
+    {
+        this->HostFlowFieldUpdateLoop();
+        ReportFlowFieldUpdateSelfCheck( deviceQ, unsf.q, ug.nCells );
+    }
+    return true;
+#else
+    return false;
+#endif
 }
 
 void UNsUpdate::DumpUpdatedStateTrace()

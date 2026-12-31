@@ -419,6 +419,17 @@ public:
     // same inputs and diffs all three output fields in place.
     void CalcTimeStepSpectrum( const TimeStepSpectrumView & view );
 
+    // B.5: LU-SGS flow-field update (UPDATE_FLOWFIELD_LUSGS), a per-cell
+    // transcription of NsUpdate::CalcFlowField (PrimToQ, += dq, QToPrim).
+    // Direct entry like CalcLusgsSweep, behind the explicit
+    // ONEFLOW_ENABLE_UNS_HIP_UPDATE_LUSGS opt-in (not whitelisted until the
+    // selfcheck and gate ladder pass).  Stages q/dq/gamma from the host
+    // planes, rewrites the owned q planes and downloads them.  Returns false
+    // without downloading when any cell trips the host's non-physical guard
+    // (density <= 0 or pressure <= 0): the host state is then untouched and
+    // the caller runs the unchanged host walk with its probe/fix semantics.
+    bool UpdateFlowFieldFromDq( const NsFlowFieldUpdateView & view );
+
     // Single-value device mirror of SutherlandViscosityNondim
     // (codes/model/src/Sutherland.cpp), for the numeric contract test that
     // pins it to the host expression.  The nondimensional form is
@@ -768,6 +779,24 @@ private:
         int cachedFaces = -1;
     };
     TimeStepSpectrumStorage timeStepSpectrumStorage_;
+
+    // B.5: staged buffers for the LU-SGS flow-field update (q += dq through
+    // the conservative round trip).  By value like the sweep storage; the
+    // planes follow the sweep's equation-major layout so a later slice can
+    // bind the update to the sweep's resident q/dq planes without a kernel
+    // change.
+    struct FlowFieldUpdateStorage
+    {
+        DeviceBuffer< Real > q;       // 5 planes, totalCells stride (in/out)
+        DeviceBuffer< Real > dq;      // 5 planes, nCells stride (in)
+        DeviceBuffer< Real > gamma;   // totalCells stride (in)
+        DeviceBuffer< int > status;   // non-physical flag written by the kernel
+
+        const void * cachedKey = nullptr;
+        int cachedCells = -1;
+        int cachedGhostCells = -1;
+    };
+    FlowFieldUpdateStorage flowFieldUpdateStorage_;
 
     DeviceBuffer< Real > qLeft_;
     DeviceBuffer< Real > qRight_;
