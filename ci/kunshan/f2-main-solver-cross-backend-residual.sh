@@ -33,6 +33,11 @@
 #   ONEFLOW_XB_HIP_ALLOW_VISCOUS_GRADIENT  export
 #                            ONEFLOW_ALLOW_VISCOUS_HIP_GRADIENT
 #                            (default: 1 for flagship, 0 for inviscid)
+#   ONEFLOW_XB_STAGE_PER_RANK  also write <tag>-stage-<rank>.tsv per MPI rank
+#                            (StageProfiler's %r expansion) and merge them into
+#                            <tag>-stage.tsv as the slowest rank per category.
+#                            The default keeps the historical single file, which
+#                            is whichever rank flushed last.
 #
 # The two viscous opt-ins are separate because the helpers that read them are:
 # UseHipBatchAdapter checks the batch switch, UseHipGradient checks the gradient
@@ -199,7 +204,11 @@ run_backend() {
         # Per-stage timing breakdown: on the HIP arm a non-zero "HIP kernel"
         # row is the evidence that the device path actually executed rather
         # than silently falling back to the host.
-        export ONEFLOW_STAGE_BREAKDOWN_FILE="$ONEFLOW_XB_RUN_ROOT/$tag-stage.tsv"
+        if [ -n "${ONEFLOW_XB_STAGE_PER_RANK:-}" ]; then
+            export ONEFLOW_STAGE_BREAKDOWN_FILE="$ONEFLOW_XB_RUN_ROOT/$tag-stage-%r.tsv"
+        else
+            export ONEFLOW_STAGE_BREAKDOWN_FILE="$ONEFLOW_XB_RUN_ROOT/$tag-stage.tsv"
+        fi
         if [ "$mode" = HIP ]; then
             export ONEFLOW_ACCEL_BACKEND=HIP
             # The CPU run always keeps the legacy host exchange so the
@@ -254,6 +263,7 @@ run_backend() {
     ) > "$log" 2>&1
     rc=$?
     set -e
+    merge_stage_per_rank "$tag"
 
     printf '%s\t%s\t%s\n' "$tag" "$ranks" "$rc" >> "$ONEFLOW_XB_RUN_ROOT/runs.tsv"
     if [ "$rc" -ne 0 ]; then
@@ -262,6 +272,37 @@ run_backend() {
     fi
     test -s "$case_dir/results/res.dat"
     test -s "$case_dir/results/aero.dat"
+}
+
+merge_stage_per_rank() {
+    [ -n "${ONEFLOW_XB_STAGE_PER_RANK:-}" ] || return 0
+    python3 - "$ONEFLOW_XB_RUN_ROOT" "$1" <<'PY'
+import glob
+import os
+import sys
+run_root, tag = sys.argv[1], sys.argv[2]
+files = sorted(glob.glob(os.path.join(run_root, f"{tag}-stage-*.tsv")))
+if not files:
+    sys.exit(f"ONEFLOW_XB_STAGE_PER_RANK set but no {tag}-stage-<rank>.tsv found")
+worst = {}
+for path in files:
+    with open(path) as handle:
+        next(handle)
+        for line in handle:
+            fields = line.rstrip("\n").split("\t")
+            if len(fields) != 2:
+                continue
+            try:
+                value = float(fields[1])
+            except ValueError:
+                continue
+            worst[fields[0]] = max(worst.get(fields[0], 0.0), value)
+with open(os.path.join(run_root, f"{tag}-stage.tsv"), "w") as out:
+    out.write("category\telapsed_ms\n")
+    for category in sorted(worst):
+        out.write(f"{category}\t{worst[category]:g}\n")
+print(f"merged {len(files)} per-rank stage files into {tag}-stage.tsv (max per category)")
+PY
 }
 
 printf 'backend\tranks\texit_code\n' > "$ONEFLOW_XB_RUN_ROOT/runs.tsv"

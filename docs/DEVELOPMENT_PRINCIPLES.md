@@ -327,6 +327,16 @@ fixing commit or test where useful, and update the rule if later evidence change
 | Guard | `ci/kunshan/f2-main-solver-cross-backend-residual.sh` now records `numeric_rc` and prints `DEVICE_PATH_REPORT` on both pass and fail; `parse-xb-device-path.py` exits 2 on missing logs or mixed device/host paths. |
 | Scope | Cluster gate scripts, paired A/B drivers, and any workflow where a shell wrapper assembles the runtime environment. |
 
+### Recorded lesson: a build without an optimization level is a failed measurement basis
+
+| Field | What to record |
+|---|---|
+| Symptom | Every host stage of the production 3D solver ran about an order of magnitude slower than its historical CI numbers in both the CPU and the HIP arm (8-core CPU 2501 ms/step on the 8-zone flagship; a 37k-cell per-cell update loop costing 42 ms/step). For days the gap was attributed to a "CPU-side slow anomaly", blocked every end-to-end CPU/GPU ratio and was about to be bisected in the solver. |
+| Root cause | The fixed-workspace configure (`scripts/build-accel.sh`) never set `CMAKE_BUILD_TYPE`, so CMake applied no `-O` to the host code (`CMAKE_CXX_FLAGS_RELEASE` empty, GCC default `-O0`) while the HIP flags carried an explicit `-O3` because `OneFLOWAccelSDK.cmake` only patched the device side. The CI scripts passed `-DCMAKE_BUILD_TYPE=Release`; the workspace flow had lost it. |
+| Rule | Compiler flags are part of the measurement basis. Before quoting any stage or end-to-end time, read `CMAKE_BUILD_TYPE`, `CMAKE_CXX_FLAGS_RELEASE` and `CMAKE_HIP_FLAGS` from the build's `CMakeCache.txt` and keep that record with the numbers; an unoptimized host build is never a CPU baseline. Changing the build type needs the same numeric evidence as a code change (res.dat bit-identity in both arms plus the device selfchecks), because the device floating-point safety flags (`-ffp-contract=off`) must not depend on the build type. |
+| Guard | `build-accel.sh --build-type` prints the chosen type and the probe scripts tee `build-flags.txt` next to the evidence; `OneFLOWAccelSDK.cmake` adds `-fno-fast-math -ffp-contract=off` regardless of build type and only delegates the optimization level to it. |
+| Scope | Any performance claim from the Kunshan workspace build, CPU baselines, and the CPU/GPU ratios derived from them. |
+
 
 ## 10. Practical text-output review checklist
 

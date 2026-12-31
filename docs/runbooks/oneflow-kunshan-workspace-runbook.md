@@ -66,18 +66,22 @@ OpenAPI 是结构化提交的默认后端（2026-12-28 实测可用）；昆山/
 
      # 仅在确需全新配置或修复配置时，在 DCU 分配内执行；日常用 build-app.sh
      bash $ONEFLOW_SRC/scripts/build-accel.sh --sdk auto --sdk-root "$ROCM_PATH" \
-       --arch gfx906 --build-dir $ONEFLOW_ROOT/build/app \
+       --arch gfx906 --build-dir $ONEFLOW_ROOT/build/app --build-type Release \
        --flags "$ONEFLOW_DTK_HIP_FLAGS" --jobs 8
 
      # 增量更新生产构建
      bash $ONEFLOW_SRC/scripts/build-accel.sh --sdk hip --sdk-root "$ROCM_PATH" \
-       --arch gfx906 --build-dir $ONEFLOW_ROOT/build/app \
+       --arch gfx906 --build-dir $ONEFLOW_ROOT/build/app --build-type Release \
        --flags "$ONEFLOW_DTK_HIP_FLAGS" --jobs 8
      ```
 
      SDK 种类不需要指定：由 `ONEFLOW_ENABLE_HIP/CUDA` 或前缀内容（`llvm/bin/clang++` /
      `bin/nvcc`）推断；`--sdk-root` 省略时取 `$ROCM_PATH`/`$CUDAToolkit_ROOT`/`$CUDA_HOME`。
      `--configure-only` 只配置不编译。CUDA 侧同一接口：`--sdk-root <CUDA Toolkit> --arch sm_80`。
+     **`--build-type Release` 不能省**：不传时 CMake 对 host 代码不加任何 `-O`（GCC 默认 -O0，
+     只有 HIP flags 由 `OneFLOWAccelSDK.cmake` 补了 `-O3`），两臂 host 阶段会慢一个量级；
+     2026-12-31 之前所有工作区测量都是在 -O0 host 上做的。配置后核对
+     `build/app/CMakeCache.txt` 里 `CMAKE_BUILD_TYPE=Release`、`CMAKE_CXX_FLAGS_RELEASE=-O3 -DNDEBUG`。
 
    - CPU-only 备用构建（不涉及 HIP 时可用，可在 CPU 节点配置）：`build/platform`。
      CPU 门禁可以指向它：

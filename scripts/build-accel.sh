@@ -21,7 +21,7 @@
 #   scripts/build-accel.sh [--sdk-root <prefix>]
 #                          [--arch <gfx906|sm_80>] [--flags "<compiler flags>"]
 #                          [--no-sdk-tests] [--jobs N] [--build-dir <dir>]
-#                          [--configure-only]
+#                          [--build-type <Debug|Release|...>] [--configure-only]
 #
 # --sdk-root defaults to $ONEFLOW_ACCEL_SDK_ROOT, then to the vendor variable
 # ($ROCM_PATH for hip, $CUDAToolkit_ROOT/$CUDA_HOME for cuda). Run it where the
@@ -42,6 +42,7 @@ sdk_flags="${ONEFLOW_ACCEL_SDK_FLAGS:-}"
 sdk_tests="ON"
 jobs=""
 build_dir="build"
+build_type=""
 configure_only=false
 
 die() {
@@ -62,6 +63,7 @@ while [ $# -gt 0 ]; do
         --no-sdk-tests) sdk_tests="OFF"; shift ;;
         --jobs) jobs="${2:?--jobs needs a number}"; shift 2 ;;
         --build-dir) build_dir="${2:?--build-dir needs a path}"; shift 2 ;;
+        --build-type) build_type="${2:?--build-type needs a value}"; shift 2 ;;
         --configure-only) configure_only=true; shift ;;
         --help|-h) usage ;;
         *) die "unknown argument: $1 (try --help)" ;;
@@ -117,12 +119,17 @@ if [ -n "$sdk_flags" ]; then
     cmake_args+=( -DONEFLOW_ACCEL_SDK_FLAGS="$sdk_flags" )
 fi
 
+if [ -n "$build_type" ]; then
+    cmake_args+=( -DCMAKE_BUILD_TYPE="$build_type" )
+fi
+
 printf 'SDK         : %s\n' "$sdk"
 printf 'SDK root    : %s\n' "$sdk_root"
 printf 'SDK arch    : %s\n' "${arch:-<node detection>}"
 printf 'SDK flags   : %s\n' "${sdk_flags:-<none>}"
 printf 'SDK tests   : %s\n' "$sdk_tests"
 printf 'build dir   : %s\n' "$build_dir"
+printf 'build type  : %s\n' "${build_type:-<none: host code compiles without -O>}"
 printf 'cmake       : %s\n' "$(command -v cmake)"
 printf 'parallelism : %s\n' "$jobs"
 
