@@ -143,7 +143,15 @@ source and tests. A plan describes intent, not proof that a feature or test exis
   ms/step). Removing it changes the host oracle's floating-point path and
   needs explicit review; until then every CPU number is quoted with the
   artifact (8-core CPU: 555 ms/step with it, ~261 without; one DCU ~90-110
-  cores with it, ~35-45 without). The merged max-over-ranks stage table had
+  cores with it, ~35-45 without). A/B on the real stream (paired-ab `133426004`,
+  per-step probe `133426565`): the slow argument persists for at least 100
+  steps (153-158 us every block); `x*x*sqrt(x)` differs from `pow` by 1 ulp on
+  100% of the far-field calls, `exp(y*log(x))` is bitwise identical (100
+  residual rows identical) but glibc 2.17's `exp` has its own slow path at
+  29 us per call, so the 8-zone/8-core CPU arm goes 55 s -> 32.7 s per 100
+  steps (1.68x) and would reach ~26.5 s (~2.1x) only with a pow that has no
+  slow path (modern libm; projection from the measured 265 ms/step balanced
+  compute, not measured). The merged max-over-ranks stage table had
   made it look like a single slow zone - attribution needs the per-rank
   tables. HIP rungs with >=16 ranks per card (730-1,026 s per 100 steps) are
   contention data, not multi-card results; Release-basis 8-ranks-per-card

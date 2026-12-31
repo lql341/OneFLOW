@@ -239,6 +239,8 @@ selfcheck **128/128 逐位一致**（`LUSGS_SELFCHECK` 行在 `xb/hip.log`）；
    **glibc 2.17（CentOS 7.6）的临界区多精度慢路径 153 µs/次**；同环境微基准 `pow(1+1e-9, 2.5)` 只要 63 ns，
    MXCSR/FTZ/DAZ 与 `hipInit` 都已排除（`evidence/probe/133422934`–`133424950`）⇒ **平台 libm 伪影**，不是算法。
    去伪影后 8 核 CPU ≈ 261 ms/步、每卡 ≈ 35–45 核。修复会动 host oracle 的浮点路径，**需显式评审后另起切片**。
+   A/B 实测（`133426004`）：`exp(y*log x)` 与 pow 逐位相同但仍 29 µs/次，8 zone 100 步 55 s → 32.7 s（1.68×）；
+   `x*x*sqrt(x)` 是纯算术但 100% 差 1 ulp；无慢路径的现代 pow 预期 ~26.5 s（≈2.1×，推算）。
    merged = max over ranks 的表曾把它显示成「只有 rank 3 慢」：归因必须看 per-rank 表。HIP 臂边界在设备上
    （1.6 ms/步），不受影响。
 
@@ -323,6 +325,14 @@ TIMESTEP 480/480、粘性 160 PASS/0 FAIL，全部 `differing=0、worst_rel=0`�
   6,144 面 ≈ 1.0 s/步，且与 -O 级别无关。CPU 臂的任何「固定成本」先怀疑库函数，用 `LD_PRELOAD` 计时并打印
   参数（`%a`）定位；别用「看起来差不多」的参数做微基准（`1+1e-9` 就漏了）。MXCSR/FTZ/DAZ 与 HIP 运行时
   已用同进程相位切换排除，不要再查。
+- **`Time elapsed` 不是墙钟**：`TimeSpan::ShowTimeSpan` 打印的是 `clock()` 进程 CPU 时间、且是**距上一次调用
+  的区间**（每次 field dump 调用一次）。门禁把 `nFieldSave=maxSteps`，所以一行 = 整个运行；`of-cpuscale.sh` /
+  `of-wlgate.sh` 的「wall」都是这个数，且 `head -1` 取的是**最先打印的 rank**。单线程、CPU 忙的 rank（CPU 臂的
+  慢 rank、HIP 自旋等待）CPU 时间 ≈ 墙钟；等待中的 rank 不计 MPI 等待。要真墙钟就在 `mpirun` 外用
+  `date +%s.%N` 包一层（`of-powstep.sh` 的做法，`mpirun_wall_seconds`），别再拿复制来的 case 直接比区间。
+- **OpenAPI `logs` 对含非 UTF-8 字节的文件返回 0 行**（`total_lines: 0`，文件其实有内容；本轮
+  `std.out.133426004`/`133426565` 中招）：改用 `download` 拉回本地，再 `LC_ALL=C iconv -c` 过滤后读。
+  macOS 的 `cut` 遇到非法字节会直接 "Illegal byte sequence" 截断输出，别误判为文件为空。
 - **cross-backend 门禁拒绝已存在的 run root**（`refusing to overwrite`，rc=2）：驱动脚本不要预先
   `mkdir -p` 运行根目录，只建父目录（`of-wlgate.sh` 首版为此白跑一次构建，`133419411`）。
 - **cross-backend 的 `rel=|d|/max(1,|a|,|b|)`**：残差 ~1e-6 量级时分母是 1，所谓 1e-12

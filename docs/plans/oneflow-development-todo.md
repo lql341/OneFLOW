@@ -287,6 +287,22 @@ stash 树 `af162cada`，binary `bd6ae4a3`，`build-flags.txt`：Release / `-O3 -
   symmetry 每 ~1k 面只要 0.08 ms/步）。去伪影后 8 核 CPU ≈ 均衡计算 261 ms/步、每卡等价 ≈ 35–45 核。
   修复会改 host oracle 的浮点路径（换 libm / vendored 正确舍入 pow / 改 `FarFieldBc` 算术），需显式评审后
   另起切片；在此之前 CPU 数字一律注明「含 glibc 2.17 pow 伪影：8 核最慢 zone ~0.29 s/步」。
+- **替代形式与端到端 A/B（`133426004` paired-ab，`133426565` 按步探针，均不重建、仅 `LD_PRELOAD` shim，
+  8 zone / 8 rank / 100 步，Release）**：
+  - 伪影**不随步数消失**：`133426565` 每 ~1,845 次调用一个块，100 步的全部块都是 153–158 µs/次、
+    x 始终 `1+2⁻⁵²`。plain 8 zone 100 步 mpirun 墙钟 64.6 s（含启动），首个打印 rank 的 5 个
+    20 步区间各 10.96–11.30 s。
+  - 候选形式在真实调用流上与 glibc 2.17 `pow` 的逐位比较（20 步，129,024 次 y≈2.5 + ~31k 次 y≈1.4）：
+    `x*x*sqrt(x)` **100% 差 1 ulp**（最低位，`1+3ε → 1+2ε`）；`exp(y*log(x))` **100% 逐位相同**，且 100 步
+    plain vs `exp(y*log(x))` 的 res.dat 全部 100 行 `worst_rel=0`。
+  - 但 glibc 2.17 的 `exp` 对极小参数也有临界区慢路径：`exp(y*log(x))` 在此 **29 µs/次**（比 pow 快 5.2×，
+    不是真快）。端到端：**55 s → 32.7 s / 100 步（1.68×）**，其中剩下 pow 5.4 s + 均衡计算 ~26.5 s。
+  - 推算（非直接实测）：若 pow ≤0.2 µs/次，8 核 CPU ≈ 26.5–27 s / 100 步（≈ 270 ms/步，≈ 2.1×）；阶梯变成
+    ~270 / 215 / 112 / 58 / 33 ms/步；8 核对 1 卡 5.1× → ~2.4×，1 核对 1 卡 4.2× → ~3.1×（1 zone 3.86 → ~2.84 s/步）。
+    HIP 臂不变（设备 pow，108 ms/步）。
+  - `x*x*sqrt(x)` 虽然是纯算术（会最快），但它改动物 oracle 的每一位远场值；真正干净的做法是**没有慢路径的现代
+    libm pow**（glibc ≥ 2.28 / CORE-MATH 式正确舍入实现），预期逐位相同但 glibc 2.17 的 pow 并非 100% 正确舍入
+    （最大 0.523 ulp），要过标准阶梯和 strict 1e-15 基线才能确认——都未实测。
 
 **第二偏差邻域二分（降级为后续，原设计保留）**：把 TRACE_QSUM 的 owned-cell 校验和推广到 `TRACE_RHS`
 的 `AFTER_INV`/`AFTER_VIS` 点与梯度场，按内部 / 接口邻接 owned / 边界邻接 owned 分别归约，8 步 trace 比两臂
@@ -557,6 +573,9 @@ LU-SGS 流场更新同样过阶梯入白名单（`133420348`），`HipProduction
   selfcheck 模式四项全 0；per-rank stage 表；HIP ~139 ms/步 vs CPU ~566）；`evidence/gate/133413563`
   （Release 口径 CPU 强扩展阶梯 8/16/32/64/128，每档 100 步：墙钟在 `logs/std.out.133413563`，
   per-rank 表 `g<N>/xb/{cpu,hip}-stage-<rank>.tsv`，merged 表 `g<N>/xb/*-stage.tsv`，`build-flags.txt`）。
+- **pow 伪影的替代形式 A/B（2026-12-31 晚，binary `5b600105`）**：`evidence/paired-ab/133426004`（trace 段：
+  逐位比较；ab8 段：plain vs `exp(y*log x)` 的 20 步区间与 res.dat 比较）、`evidence/probe/133426565`
+  （按步 pow 成本与参数，`POWSTEP` 行在 `run.log`，墙钟在 `logs/std.out.133426565`）。
 - **边界 BC 归因（2026-12-31 晚，stash 树 `5d2f4ffb`）**：`evidence/probe/133422934`（family 分项 + 面数普查；
   pow 段因脚本路径笔误未跑）、`evidence/probe/133423802`（完整三段：family / pow / micro）、
   `evidence/probe/133424633`（MXCSR 相位）、`evidence/probe/133424950`（参数级 `POWSLOW` 行在 `run-shim.log`）。
