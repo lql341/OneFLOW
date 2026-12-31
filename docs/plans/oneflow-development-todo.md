@@ -102,6 +102,29 @@ aero 0、device-path usable（NaN 修复保持）。**结论：第二偏差在 s
 2. CPU 臂 4× 变慢的二分（老快照 A/B + 节点对照）——影响所有 CPU 基线数字。
 3. SA 扫守卫修复 + `calc_time_step` 评估照旧排队。
 
+**2026-12-31 多卡 + 时间步设备化（commit `42bb0d077`，作业 `133399190`/`133403113`/`133404071`）**：
+
+**多卡（`133399190`，4 节点 128 核 16 DCU，每卡 8 rank，rank 按 local rank % 4 撒到本节点 4 卡）**：
+32-zone/4 卡、64-zone/8 卡、128-zone/16 卡，各 100 步，zone=rank 且 manifest 全过。
+| 配置 | CPU ms/步 | HIP ms/步 | CPU/HIP |
+|---|---:|---:|---:|
+| 32 rank / 4 卡 | 1,017.4 | **390.0** | 2.61× |
+| 64 rank / 8 卡 | 518.8 | **206.4** | 2.51× |
+| 128 rank / 16 卡 | 266.5 | **113.8** | 2.34× |
+对照单卡阶梯：32 rank 单卡 793.7 → 4 卡 390.0（**2.04×，卡数近线性**）；128 rank 4 卡
+(32 rank/卡) 328.2 → 16 卡(8 rank/卡) **113.8**（2.88×）——**卡间扩展在 8 rank/卡 配对下近线性**。
+同样 294k cell，16 卡 113.8 vs 1 卡 8-zone 444.5（**3.9×**）。新发现：64-zone aero fail
+（1e-6，32/128-zone 均过——64 zone 分区特异，待查）；residual fail 3e-11 为已知第二偏差。
+
+**时间步设备化（`133403113`/`133404071`，显式 `ONEFLOW_ENABLE_UNS_HIP_TIME_STEP_LUSGS`）**：
+per-cell kernel 逐项转录 host per-face 谱循环（visSRModel 2/3，model 1 因 host 读 stale
+nscom.gama 刻意不转录、走 host 回退）。selfcheck **480/480 逐位一致**（invsr/vissr/timestep
+全 0）；consume 门禁与改前 20 步**逐位一致**（residual 4.485883e-12 同值）；`calc_time_step`
+**151.0 → 7.8 ms/步（~19×）**，HIP 臂顶层 ~444 → **~318 ms/步**；8c/1d 比值 5.6× → **~7.8×**。
+坑：**纯输出 DeviceBuffer 也要在 launch 前 Resize**——首版漏了导致 kernel VMFault（`133401947`）。
+待入白名单（走标准阶梯后）。HIP 臂剩余结构：LU-SGS 扫 138.5 ms（44%）、update_res 122.9（39%）、
+`lusgs_update_flowfield` 42.0（13%，host）——下一个目标是 update_flowfield 设备化与扫的 staging。
+
 **2026-12-31 32核 vs 1卡实测（`133385503`，b14r1n13，HEAD `103226075`，20 步两臂同作业）**：
 回答"32 核对 1 卡是多少"。**集群 QOS 硬性限制 cpu:dcu ≤ 8:1**（8 核+1 卡可提交、9 核即拒——
 这就是「1 DCU 槽 = 8 核」的底层规则），因此按规则申请 32 核+4 卡、HIP 臂用
